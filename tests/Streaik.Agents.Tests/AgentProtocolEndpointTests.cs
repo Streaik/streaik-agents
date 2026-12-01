@@ -432,7 +432,7 @@ public sealed class AgentProtocolEndpointTests
         Assert.Equal("application/json", rejected.Content.Headers.ContentType?.MediaType);
         Assert.DoesNotContain(secret, await rejected.Content.ReadAsStringAsync());
 
-        host.Gateway.Respond = _ => GatewayFixture.Reply(GatewayFixture.FirstDelta + $"data: {{\"type\":\"error\",\"message\":\"{secret}\"}}\n\n", stream: true);
+        host.Gateway.Respond = _ => GatewayFixture.Reply(GatewayFixture.FirstDelta + $"data: {{\"type\":\"error\",\"message\":\"stack trace: {secret}\"}}\n\n", stream: true);
         using var interrupted = await SendAsync(host, chat, body);
         Assert.Equal(HttpStatusCode.OK, interrupted.StatusCode);
         var sse = await interrupted.Content.ReadAsStringAsync();
