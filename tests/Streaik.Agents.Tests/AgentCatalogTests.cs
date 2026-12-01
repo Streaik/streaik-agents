@@ -12,6 +12,8 @@ namespace Streaik.Agents.Tests;
 
 public sealed class AgentCatalogTests
 {
+    private const string ExpectedOpenAIDefaultModel = "openai/gpt-6.2-sol";
+
     [Fact]
     public async Task Bundled_agents_keep_their_names_instructions_and_first_model()
     {
@@ -22,7 +24,7 @@ public sealed class AgentCatalogTests
             ("CerebrasAgent", "cerebras/gpt-oss-120b"),
             ("GoogleAgent", "google/gemini-omni-1.2-flash"),
             ("MistralAgent", "mistral/mistral-medium-3-5"),
-            ("OpenAIAgent", "openai/gpt-6.1-sol"),
+            ("OpenAIAgent", ExpectedOpenAIDefaultModel),
             ("SpaceXAIAgent", "spacexai/grok-4.7")
         }, definitions.Select(agent => (agent.Name, agent.Models?.FirstOrDefault()?.Id ?? agent.Model?.Id)));
         Assert.All(definitions, agent =>
@@ -49,7 +51,7 @@ public sealed class AgentCatalogTests
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
         Assert.Single(host.Gateway.Calls, call => call.Endpoint.AbsolutePath == "/base/v1/models");
         var call = Assert.Single(host.Gateway.Calls, call => call.Endpoint.AbsolutePath == "/base/v1/responses");
-        Assert.Equal("openai/gpt-6.1-sol", call.Body.GetProperty("model").GetString());
+        Assert.Equal(ExpectedOpenAIDefaultModel, call.Body.GetProperty("model").GetString());
         Assert.Equal("/base/v1/responses", call.Endpoint.AbsolutePath);
     }
 
@@ -111,7 +113,7 @@ public sealed class AgentCatalogTests
         Assert.Same(resolved[0], Assert.Single(await catalog.ResolveAsync(["openaiagent"])));
         Assert.Equal(1, container.Listings);
         clock.Now = clock.Now.AddMinutes(10);
-        Assert.Equal("openai/gpt-6.1-sol", Assert.Single(await catalog.ResolveAsync(["openaiagent"])).Models![0]!.Id);
+        Assert.Equal(ExpectedOpenAIDefaultModel, Assert.Single(await catalog.ResolveAsync(["openaiagent"])).Models![0]!.Id);
         Assert.Equal(2, container.Listings);
     }
 
