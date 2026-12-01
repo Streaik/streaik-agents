@@ -35,7 +35,7 @@ internal sealed class NativeRound
 internal abstract class NativeGatewayProtocol
 {
     private static readonly string[] UnsupportedMetadata = ["background", "previous_response_id", "previousResponseId", "conversation", "multi_agent",
-        "multiAgent", "mcp_servers", "mcpServers", "container", AgentExecutionApproval.ProofsKey, AgentExecutionApproval.HistoryKey];
+        "multiAgent", "mcp_servers", "mcpServers", AgentExecutionApproval.ProofsKey, AgentExecutionApproval.HistoryKey];
 
     protected abstract string Route { get; }
     protected abstract HttpContent Encode(NativeRequest request);
@@ -100,25 +100,29 @@ internal abstract class NativeGatewayProtocol
         foreach (var (name, value) in model.ProviderMetadata ?? [])
         {
             if (value.ValueKind is JsonValueKind.Null or JsonValueKind.Undefined) continue;
-            if (UnsupportedMetadata.Contains(name, StringComparer.OrdinalIgnoreCase)
-                || name.Equals("tools", StringComparison.OrdinalIgnoreCase) && (value.ValueKind != JsonValueKind.Array || value.GetArrayLength() != 0))
-                throw Unsupported("The configured provider options use tools, continuation, or background features that this agent transport does not support.");
             var canonical = supported.FirstOrDefault(field => field.Equals(name, StringComparison.OrdinalIgnoreCase));
+            if (UnsupportedMetadata.Contains(name, StringComparer.OrdinalIgnoreCase)
+                || canonical is null && (name.Equals("container", StringComparison.OrdinalIgnoreCase)
+                    || name.Equals("tools", StringComparison.OrdinalIgnoreCase) && (value.ValueKind != JsonValueKind.Array || value.GetArrayLength() != 0)))
+                throw Unsupported("The configured provider options use tools, continuation, or background features that this agent transport does not support.");
             if (canonical is not null && !fields.TryAdd(canonical, value))
                 throw InvalidOptions();
         }
         return fields;
     }
 
-    protected static HttpContent EncodeWithOptions<T>(T request, Dictionary<string, JsonElement> fields, JsonSerializerOptions json)
+    protected static HttpContent EncodeWithOptions<T>(T request, Dictionary<string, JsonElement> fields, JsonSerializerOptions json,
+        bool preserveNativeValues = false)
     {
         if (fields.Count == 0) return JsonContent.Create(request, options: json);
         try
         {
             foreach (var field in JsonSerializer.SerializeToElement(request, json).EnumerateObject())
                 if (field.Value.ValueKind != JsonValueKind.Null) fields[field.Name] = field.Value;
-            var typed = JsonSerializer.SerializeToElement(fields).Deserialize<T>(json);
-            return JsonContent.Create(typed, options: json);
+            var merged = JsonSerializer.SerializeToElement(fields);
+            var typed = merged.Deserialize<T>(json);
+            // Still validate against the protocol model, but avoid losing values (such as explicit nulls) inside native options.
+            return preserveNativeValues ? JsonContent.Create(merged, options: json) : JsonContent.Create(typed, options: json);
         }
         catch (JsonException) { throw InvalidOptions(); }
     }

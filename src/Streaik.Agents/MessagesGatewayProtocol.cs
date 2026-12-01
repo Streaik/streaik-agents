@@ -7,7 +7,7 @@ using Streaik.Responses;
 
 namespace Streaik.Agents;
 
-internal sealed class MessagesGatewayProtocol : NativeGatewayProtocol
+internal sealed class MessagesGatewayProtocol(bool anthropic) : NativeGatewayProtocol
 {
     public const string Path = "v1/messages";
     private const int DefaultMaxTokens = 4096;
@@ -15,10 +15,11 @@ internal sealed class MessagesGatewayProtocol : NativeGatewayProtocol
 
     private static readonly string[] ProviderOptions = ["max_tokens", "max_output_tokens", "temperature", "top_p", "top_k", "stop_sequences",
         "cache_control", "inference_geo", "service_tier", "speed", "thinking", "output_config", "metadata"];
+    private static readonly string[] AnthropicOptions = [.. ProviderOptions, "tools", "container"];
 
     protected override HttpContent Encode(NativeRequest input)
     {
-        var fields = ReadMetadata(input.Model, ProviderOptions);
+        var fields = ReadMetadata(input.Model, anthropic ? AnthropicOptions : ProviderOptions);
         var tokens = input.Options?.MaxOutputTokens ?? TokenLimit(fields, "max_tokens") ?? TokenLimit(fields, "max_output_tokens") ?? DefaultMaxTokens;
         if (tokens <= 0) throw InvalidOptions();
         fields.Remove("max_output_tokens");
@@ -52,11 +53,19 @@ internal sealed class MessagesGatewayProtocol : NativeGatewayProtocol
             }).OfType<MessageContentBlock>().ToArray());
         }
         if (messages.Count == 0) throw new AgentRequestException("The Messages transport needs at least one user or assistant message.");
+        var localTools = input.Tools.Select(tool => new MessageToolDefinition
+            { Name = tool.Name, Description = tool.Description, InputSchema = tool.Schema }).ToList();
+        if (input.ToolMode is NoneChatToolMode)
+            fields.Remove("container"); // Skills can require code execution, which is disabled in this mode.
+        if (fields.Remove("tools", out var configured) && input.ToolMode is not NoneChatToolMode)
+            MergeServerTools(fields, configured, localTools);
+
         var named = (input.ToolMode as RequiredChatToolMode)?.RequiredFunctionName;
-        var choice = input.Tools.Count == 0 ? null : new MessageToolChoice
+        var parallel = input.Parallel ?? (fields.ContainsKey("tools") ? input.Options?.AllowMultipleToolCalls : null);
+        var choice = localTools.Count == 0 && parallel is null ? null : new MessageToolChoice
         {
             Type = input.ToolMode is RequiredChatToolMode ? named is null ? "any" : "tool" : "auto",
-            Name = named, DisableParallelToolUse = input.Parallel is { } parallel ? !parallel : null
+            Name = named, DisableParallelToolUse = parallel is { } allowed ? !allowed : null
         };
         MessagesOutputConfig? output = null;
         if (input.Options?.ResponseFormat is ChatResponseFormatJson json)
@@ -73,10 +82,9 @@ internal sealed class MessagesGatewayProtocol : NativeGatewayProtocol
             Temperature = input.Options?.Temperature ?? input.Model.Options?.Temperature, TopP = input.Options?.TopP,
             StopSequences = input.Options?.StopSequences?.ToList(),
             System = system.Count > 0 ? new MessagesContent(system) : null,
-            Tools = input.Tools.Count == 0 ? null : input.Tools.Select(tool => new MessageToolDefinition
-                { Name = tool.Name, Description = tool.Description, InputSchema = tool.Schema }).ToList(),
+            Tools = localTools.Count == 0 || fields.ContainsKey("tools") ? null : localTools,
             ToolChoice = choice, OutputConfig = output
-        }, fields, MessagesJson.Default);
+        }, fields, MessagesJson.Default, preserveNativeValues: anthropic);
 
         void Append(string role, IEnumerable<MessageContentBlock> content)
         {
@@ -90,6 +98,31 @@ internal sealed class MessagesGatewayProtocol : NativeGatewayProtocol
             }
             else messages.Add(new() { Role = role, Content = new MessagesContent(blocks) });
         }
+    }
+
+    private static void MergeServerTools(Dictionary<string, JsonElement> fields, JsonElement configured, List<MessageToolDefinition> localTools)
+    {
+        if (configured.ValueKind != JsonValueKind.Array) throw InvalidOptions();
+        var names = localTools.Select(tool => tool.Name).ToHashSet(StringComparer.Ordinal);
+        List<JsonElement> serverTools = [];
+        foreach (var tool in configured.EnumerateArray())
+        {
+            if (tool.ValueKind != JsonValueKind.Object || !tool.TryGetProperty("name", out var nameField) || nameField.ValueKind != JsonValueKind.String
+                || nameField.GetString() is not ("code_execution" or "web_fetch" or "web_search" or "advisor")
+                || !tool.TryGetProperty("type", out var typeField) || typeField.ValueKind != JsonValueKind.String)
+                throw Unsupported("Only Anthropic server tools can be configured in Messages provider options.");
+            var properties = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "input_schema" };
+            if (tool.EnumerateObject().Any(field => !properties.Add(field.Name))) throw InvalidOptions();
+            var name = nameField.GetString()!;
+            var type = typeField.GetString()!;
+            if (type.Length != name.Length + 9 || !type.StartsWith(name + "_", StringComparison.Ordinal)
+                || type.AsSpan(name.Length + 1).IndexOfAnyExceptInRange('0', '9') >= 0)
+                throw Unsupported("Only Anthropic server tools can be configured in Messages provider options.");
+            // Caller and agent-hosted functions retain ownership of their names.
+            if (names.Add(name)) serverTools.Add(tool);
+        }
+        if (serverTools.Count != 0)
+            fields["tools"] = JsonSerializer.SerializeToElement(localTools.Select(tool => JsonSerializer.SerializeToElement(tool, MessagesJson.Default)).Concat(serverTools));
     }
 
     public override NativeRound Decode(JsonElement body)
@@ -148,7 +181,7 @@ internal sealed class MessagesGatewayProtocol : NativeGatewayProtocol
                             state.Text.Append(text);
                             if (text.Length > 0) yield return text;
                             break;
-                        case ("input_json_delta", "tool_use") when delta.PartialJson is { } args:
+                        case ("input_json_delta", "tool_use" or "server_tool_use") when delta.PartialJson is { } args:
                             state.HasArguments = true;
                             state.Arguments.Append(args);
                             break;
@@ -198,9 +231,11 @@ internal sealed class MessagesGatewayProtocol : NativeGatewayProtocol
             round.Replay = new MessagesReplayContent(blocks.Where(block => block.Type is not "thinking" || !string.IsNullOrEmpty(block.Signature)).ToArray());
     }
 
-    private static void CheckBlock(MessageContentBlock? block)
+    private void CheckBlock(MessageContentBlock? block)
     {
-        if (block?.Type is not ("text" or "tool_use" or "thinking" or "redacted_thinking")) throw InvalidReply();
+        if (block?.Type is not ("text" or "tool_use" or "thinking" or "redacted_thinking")
+            && !(anthropic && block?.Type is ("server_tool_use" or "web_search_tool_result" or "web_fetch_tool_result" or "advisor_tool_result"
+                or "code_execution_tool_result" or "bash_code_execution_tool_result" or "text_editor_code_execution_tool_result"))) throw InvalidReply();
         if (block is { Type: "tool_use", Caller.Type: not "direct" }) throw InvalidReply();
     }
 
@@ -261,7 +296,7 @@ internal sealed class MessagesGatewayProtocol : NativeGatewayProtocol
                 Block.Thinking = Thinking.ToString();
                 Block.Signature = Signature.Length == 0 ? null : Signature.ToString();
             }
-            if (Block.Type == "tool_use" && HasArguments)
+            if (Block.Type is ("tool_use" or "server_tool_use") && HasArguments)
             {
                 using var args = JsonDocument.Parse(Arguments.ToString(), new JsonDocumentOptions { AllowDuplicateProperties = false });
                 Block.Input = args.RootElement.Clone();

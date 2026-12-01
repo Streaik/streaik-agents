@@ -90,7 +90,7 @@ public sealed partial class AgentRuntime(HttpClient gateway, HostedToolAccess? h
         {
             Agent.DefaultTransport => new ResponsesChatClient(gateway, definition.Name!, target.Model, target.Headers, defaults, accounting,
                 turn, target.Tools.Server, target.Tools.NativeMcp, approvals, reportHostedActivity, standardProtocol),
-            MessagesGatewayProtocol.Path => new NativeGatewayChatClient(new MessagesGatewayProtocol(), gateway, target, defaults,
+            MessagesGatewayProtocol.Path => new NativeGatewayChatClient(new MessagesGatewayProtocol(GetProvider(target.Model) == "anthropic"), gateway, target, defaults,
                 accounting, turn, approvals?.Execution, reportHostedActivity),
             ChatCompletionsGatewayProtocol.Path => new NativeGatewayChatClient(new ChatCompletionsGatewayProtocol(), gateway, target, defaults,
                 accounting, turn, approvals?.Execution, reportHostedActivity),
