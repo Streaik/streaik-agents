@@ -86,8 +86,9 @@ internal sealed class ResponsesChatClient(HttpClient gateway, AgentModel model, 
                 }
                 else if (part is ResponseCompleted completed) { result = completed.Response; break; }
                 else if (part is ResponseIncompleteEvent incomplete && IsOutputLimit(incomplete.Response)) { result = incomplete.Response; break; }
-                else if (part is ResponseFailed or ResponseError or ResponseIncompleteEvent)
-                    throw new InvalidOperationException("The upstream did not complete the response.");
+                else if (part is ResponseFailed failed) throw UpstreamFailure(failed.Response.Error?.Message);
+                else if (part is ResponseError error) throw UpstreamFailure(ReadError(error));
+                else if (part is ResponseIncompleteEvent failedIncomplete) throw UpstreamFailure(failedIncomplete.Response.Error?.Message);
                 else if (relay && ReadGatewayActivity(part) is { } activity)
                 {
                     if (activity.Output is null && activity.Error is null && gatewayCall is null)
@@ -360,7 +361,9 @@ internal sealed class ResponsesChatClient(HttpClient gateway, AgentModel model, 
             }
         }
         if (enableTools && nativeTools is { Length: > 0 }) (tools ??= []).AddRange(nativeTools);
-        if (enableTools && model.ProviderMetadata?.GetValueOrDefault("tools") is { ValueKind: JsonValueKind.Array } configuredTools)
+        var anthropic = model.Id?.StartsWith("anthropic/", StringComparison.Ordinal) == true
+            && model.Id is not "anthropic/agent" && !model.Id.StartsWith("anthropic/agent/", StringComparison.Ordinal);
+        if (!anthropic && enableTools && model.ProviderMetadata?.GetValueOrDefault("tools") is { ValueKind: JsonValueKind.Array } configuredTools)
         {
             foreach (var tool in configuredTools.Deserialize<List<ResponseToolDefinition?>>(ResponseJson.Default)!)
             {
@@ -411,8 +414,22 @@ internal sealed class ResponsesChatClient(HttpClient gateway, AgentModel model, 
         // Configured options are native request fields, not application metadata. Deserialize the merged
         // object so known fields remain typed and unknown ones become root extension data. Runtime values win.
         var fields = new Dictionary<string, JsonElement>(StringComparer.OrdinalIgnoreCase);
+        var native = new Dictionary<string, JsonElement>(StringComparer.Ordinal);
         foreach (var (name, value) in metadata)
-            if (!ProtectedFields.Contains(name)) fields[name] = value;
+        {
+            if (anthropic && name == "tools" && enableTools) native[name] = value;
+            else if (ProtectedFields.Contains(name)) continue;
+            else if (!anthropic || name is "max_output_tokens" or "temperature" or "top_p" or "reasoning" or "parallel_tool_calls") fields[name] = value;
+            else if (name != "max_tokens") native[name] = value;
+        }
+        if (anthropic && request.MaxOutputTokens is null && !fields.ContainsKey("max_output_tokens")
+            && metadata.TryGetValue("max_tokens", out var limit))
+        {
+            if (limit.ValueKind != JsonValueKind.Number || !limit.TryGetInt32(out var max) || max <= 0)
+                throw new AgentRequestException("Anthropic requires a positive max_tokens value.", "invalid_agent_model_options");
+            request.MaxOutputTokens = max;
+        }
+        if (native.Count != 0) fields["anthropic"] = JsonSerializer.SerializeToElement(native, ResponseJson.Default);
         if (!enableTools)
         {
             fields.Remove("parallel_tool_calls");
@@ -486,7 +503,19 @@ internal sealed class ResponsesChatClient(HttpClient gateway, AgentModel model, 
     private void CheckResult(ResponseResult result)
     {
         if (result.Error is not null || result.Status != "completed" && !IsOutputLimit(result))
-            throw new InvalidOperationException("The upstream did not complete the response.");
+            throw UpstreamFailure(result.Error?.Message);
+    }
+
+    private static string? ReadError(ResponseError error) => !string.IsNullOrWhiteSpace(error.Message) ? error.Message
+        : error.AdditionalProperties?.TryGetValue("error", out var nested) == true && nested.ValueKind == JsonValueKind.Object
+            && nested.TryGetProperty("message", out var text) && text.ValueKind == JsonValueKind.String ? text.GetString() : null;
+
+    private AgentUpstreamStreamException UpstreamFailure(string? diagnostic)
+    {
+        var credentials = (headers ?? AgentRuntime.EmptyHeaders).Where(header => ResponseErrorDiagnostics.IsCredentialHeader(header.Key))
+            .Select(header => header.Value).Concat(gateway.DefaultRequestHeaders.Where(header => ResponseErrorDiagnostics.IsCredentialHeader(header.Key))
+                .SelectMany(header => header.Value)).SelectMany(ResponseErrorDiagnostics.CredentialValues);
+        return new AgentUpstreamStreamException(ResponseErrorDiagnostics.Sanitize(diagnostic, credentials));
     }
 
     internal static string GetText(ResponseResult result) => result.OutputText ?? string.Concat(result.OutputItems

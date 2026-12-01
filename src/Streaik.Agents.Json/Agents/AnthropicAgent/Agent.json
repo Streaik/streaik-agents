@@ -6,6 +6,7 @@
     "model": {
         "id": "anthropic/claude-sonnet-5-5",
         "providerHeaders": {
+            "anthropic-version": "2026-10-21",
             "anthropic-beta": "advisor-tool-2026-03-01"
         },
         "providerMetadata": {

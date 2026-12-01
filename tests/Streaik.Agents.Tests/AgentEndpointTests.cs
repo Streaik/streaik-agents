@@ -444,16 +444,70 @@ public sealed class AgentEndpointTests
         Assert.DoesNotContain(events, e => EventType(e) is "finish" or "response.completed");
     }
 
-    [Fact]
-    public async Task Upstream_error_details_are_not_exposed()
+    [Theory]
+    [InlineData(HttpStatusCode.BadRequest, "upstream_error")]
+    [InlineData(HttpStatusCode.TooManyRequests, "rate_limit_exceeded")]
+    public async Task Gateway_HTTP_diagnostic_preserves_status_and_redacts_credentials(HttpStatusCode status, string code)
     {
         await using var host = await TestAgentHost.StartAsync();
-        host.Gateway.Respond = _ => GatewayFixture.Reply("""{"error":{"message":"private upstream detail"}}""", status: HttpStatusCode.TooManyRequests);
+        host.Gateway.Respond = _ => GatewayFixture.Reply("""{"error":{"message":"Invalid provider options for private-fixture-key"}}""", status: status);
+        using var request = TestAgentHost.Post(Chat, ChatBody, "private-fixture-key");
+        using var response = await host.Client.SendAsync(request);
+        Assert.Equal(status, response.StatusCode);
+        var wire = await response.Content.ReadAsStringAsync();
+        Assert.Contains("Invalid provider options for [redacted]", wire);
+        Assert.DoesNotContain("private-fixture-key", wire);
+        Assert.Equal(code, await ErrorCodeAsync(response));
+    }
+
+    [Theory]
+    [InlineData("[1,2,3]")]
+    [InlineData("{malformed")]
+    [InlineData("{\"error\":{\"message\":\"stack trace: private upstream detail\"}}")]
+    public async Task Unsafe_gateway_HTTP_errors_fall_back_without_replacing_status(string body)
+    {
+        await using var host = await TestAgentHost.StartAsync();
+        host.Gateway.Respond = _ => GatewayFixture.Reply(body, status: HttpStatusCode.BadRequest);
         using var request = TestAgentHost.Post(Chat, ChatBody, "fake-key");
         using var response = await host.Client.SendAsync(request);
-        Assert.Equal(HttpStatusCode.TooManyRequests, response.StatusCode);
-        Assert.DoesNotContain("private upstream detail", await response.Content.ReadAsStringAsync());
-        Assert.Equal("rate_limit_exceeded", await ErrorCodeAsync(response));
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+        Assert.Contains("The gateway rejected the agent request.", await response.Content.ReadAsStringAsync());
+    }
+
+    [Theory]
+    [InlineData(Chat, false)]
+    [InlineData(Chat, true)]
+    [InlineData(Responses, true)]
+    public async Task Gateway_stream_diagnostic_reaches_the_client_before_or_after_text(string route, bool partial)
+    {
+        await using var host = await TestAgentHost.StartAsync();
+        host.Gateway.Respond = _ => GatewayFixture.Reply((partial ? GatewayFixture.FirstDelta : "")
+            + "data: {\"type\":\"error\",\"code\":\"upstream_error\",\"message\":\"Invalid thinking configuration for private-fixture-key\"}\n\n", stream: true);
+        using var request = TestAgentHost.Post(route, route == Chat ? ChatBody : new { model = "GreetingAgent", input = "Say hi", stream = true }, "private-fixture-key");
+        using var response = await host.Client.SendAsync(request);
+        var wire = await response.Content.ReadAsStringAsync();
+        Assert.Contains("Invalid thinking configuration for [redacted]", wire);
+        Assert.DoesNotContain("private-fixture-key", wire);
+        Assert.Equal(partial ? HttpStatusCode.OK : HttpStatusCode.BadGateway, response.StatusCode);
+        if (!partial) return;
+        var events = Events(wire, out var done);
+        Assert.True(done);
+        Assert.Equal(route == Chat ? "error" : "response.failed", EventType(events[^1]));
+        Assert.DoesNotContain(events, e => EventType(e) is "finish" or "response.completed");
+    }
+
+    [Fact]
+    public async Task A_workflow_participant_HTTP_diagnostic_reaches_the_client()
+    {
+        await using var host = await TestAgentHost.StartAsync();
+        host.Gateway.Respond = call => call.Body.GetProperty("model").ValueEquals("openai/review")
+            ? GatewayFixture.Reply("""{"error":{"message":"Invalid reviewer configuration."}}""", status: HttpStatusCode.UnprocessableEntity)
+            : GatewayFixture.Text(call, "draft");
+        using var request = TestAgentHost.Post(Responses, new { models = new[] { "GreetingAgent", "ReviewAgent" }, input = "Say hi" }, "fake-key");
+        using var response = await host.Client.SendAsync(request);
+        var wire = await response.Content.ReadAsStringAsync();
+        Assert.Contains("Invalid reviewer configuration.", wire);
+        Assert.Equal(HttpStatusCode.UnprocessableEntity, response.StatusCode);
     }
 
     [Fact]
