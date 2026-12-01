@@ -24,9 +24,10 @@ public sealed class AgentSkillTests
     public async Task Local_skills_continue_on_the_selected_native_transport(string transport, bool stream)
     {
         await using var host = await TestAgentHost.StartAsync();
+        const string callId = "call_native";
         var calls = 0;
         host.Gateway.Respond = call => ++calls == 1
-            ? GatewayFixture.Native(call, tool: "streaik_activate_skill", arguments: "{\"skill_id\":\"planning\"}")
+            ? GatewayFixture.Native(call, tool: SkillToolSet.ActivateSkill, id: callId, arguments: "{\"skill_id\":\"planning\"}")
             : GatewayFixture.Native(call, "Skill run complete");
         using var request = TestAgentHost.Post(stream ? Chat : Responses, new
         {
@@ -44,14 +45,41 @@ public sealed class AgentSkillTests
         {
             Assert.Contains("Skill run", wire);
             Assert.Contains(" complete", wire);
-            Assert.Contains("tool-output-available", wire);
+            Assert.Collection(ToolFrames(wire),
+                call => AssertActivity(call, "tool-input-available", callId),
+                output => AssertActivity(output, "tool-output-available", callId));
         }
         else Assert.Contains("Skill run complete", wire);
         var upstream = host.Gateway.Calls.ToArray();
         Assert.Equal(2, upstream.Length);
         Assert.All(upstream, call => Assert.Equal($"/base/{transport}", call.Endpoint.AbsolutePath));
-        Assert.Contains(InlineInstructions, upstream[1].Body.GetProperty("messages").GetRawText());
-        Assert.Contains("call_native", upstream[1].Body.GetProperty("messages").GetRawText());
+
+        var replay = upstream[1].Body.GetProperty("messages").EnumerateArray().ToArray();
+        var assistant = replay[^2];
+        var result = replay[^1];
+        Assert.Equal("assistant", assistant.GetProperty("role").GetString());
+        if (transport == "v1/messages")
+        {
+            var toolUse = Assert.Single(assistant.GetProperty("content").EnumerateArray());
+            Assert.Equal("tool_use", toolUse.GetProperty("type").GetString());
+            Assert.Equal(callId, toolUse.GetProperty("id").GetString());
+            Assert.Equal(SkillToolSet.ActivateSkill, toolUse.GetProperty("name").GetString());
+            Assert.Equal("user", result.GetProperty("role").GetString());
+            var toolResult = Assert.Single(result.GetProperty("content").EnumerateArray());
+            Assert.Equal("tool_result", toolResult.GetProperty("type").GetString());
+            Assert.Equal(callId, toolResult.GetProperty("tool_use_id").GetString());
+            Assert.Contains(InlineInstructions, toolResult.GetProperty("content").GetString());
+        }
+        else
+        {
+            var toolCall = Assert.Single(assistant.GetProperty("tool_calls").EnumerateArray());
+            Assert.Equal(callId, toolCall.GetProperty("id").GetString());
+            Assert.Equal(SkillToolSet.ActivateSkill, toolCall.GetProperty("function").GetProperty("name").GetString());
+            Assert.Equal("tool", result.GetProperty("role").GetString());
+            Assert.Equal(callId, result.GetProperty("tool_call_id").GetString());
+            Assert.Contains(InlineInstructions, result.GetProperty("content").GetString());
+        }
+
         var usage = AgentAccountingTests.Terminal(wire, chat: stream, stream: stream);
         Assert.Equal(16, (int?)usage["usage"]![stream ? "totalTokens" : "total_tokens"]);
         Assert.Equal(0.008m, (decimal?)usage[stream ? "providerMetadata" : "metadata"]!["gateway"]!["cost"]);

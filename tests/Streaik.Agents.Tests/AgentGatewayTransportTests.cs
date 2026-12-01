@@ -212,8 +212,8 @@ public sealed class AgentGatewayTransportTests
     public async Task Invalid_tool_arguments_are_not_dispatched_and_length_is_preserved(string transport)
     {
         await using var host = await TestAgentHost.StartAsync();
-        var body = Parse($$"""
-            {"agent":{"name":"Inline","transport":"{{transport}}","model":{"id":"openai/test"}},"stream":true,
+        var body = Parse($$$"""
+            {"agent":{"name":"Inline","transport":"{{{transport}}}","model":{"id":"openai/test"}},"stream":true,
              "messages":[{"role":"user","content":"Forecast?"}],"tools":[{"type":"function","function":{"name":"weather"}}]}
             """);
         host.Gateway.Respond = call => GatewayFixture.Native(call, tool: "weather", arguments: "{\"city\":");

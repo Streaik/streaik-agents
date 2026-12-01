@@ -88,7 +88,7 @@ public sealed partial class AgentRuntime(HttpClient gateway, HostedToolAccess? h
         var definition = target.Definition;
         IChatClient client = GetTransport(definition) switch
         {
-            Agent.DefaultTransport => new ResponsesChatClient(gateway, target.Model, target.Headers, defaults, accounting,
+            Agent.DefaultTransport => new ResponsesChatClient(gateway, definition.Name!, target.Model, target.Headers, defaults, accounting,
                 turn, target.Tools.Server, target.Tools.NativeMcp, approvals, reportHostedActivity, standardProtocol),
             MessagesGatewayProtocol.Path => new NativeGatewayChatClient(new MessagesGatewayProtocol(), gateway, target, defaults,
                 accounting, turn, approvals?.Execution, reportHostedActivity),

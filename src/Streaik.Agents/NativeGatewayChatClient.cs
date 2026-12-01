@@ -318,7 +318,7 @@ internal sealed class NativeGatewayChatClient(NativeGatewayProtocol protocol, Ht
 
     private void Account(NativeRound result, ref UsageDetails? total)
     {
-        accounting?.Observe(result.Usage, result.Gateway);
+        accounting?.Observe(target.Definition.Name!, AgentRuntime.GetProvider(target.Model), result.Usage, result.Gateway);
         if (result.Usage is { } usage) (total ??= new UsageDetails()).Add(new UsageDetails
         {
             InputTokenCount = usage.InputTokens, OutputTokenCount = usage.OutputTokens, TotalTokenCount = usage.TotalTokens

@@ -211,7 +211,7 @@ public sealed partial class AgentRuntime
             using var response = await gateway.SendAsync(request, ct);
             response.EnsureSuccessStatusCode();
             var decision = await response.Content.ReadFromJsonAsync<DecisionResponse>(ct);
-            if (decision is not null) accounting?.ObserveDecision(decision);
+            if (decision is not null) accounting?.ObserveDecision(agent.Name!, GetProvider(router), decision);
             return decision?.Answers is { Count: 1 } answers && answers.TryGetValue("model", out var answer)
                 && answer is DecisionChoiceAnswer { Choice: { } choice } ? candidates.FirstOrDefault(model => model.Id == choice) : null;
         }

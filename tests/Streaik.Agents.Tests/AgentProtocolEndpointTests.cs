@@ -117,25 +117,42 @@ public sealed class AgentProtocolEndpointTests
     [InlineData(false)]
     public async Task Decisions_preserves_the_winner_across_repeated_tool_rounds(bool chat)
     {
-        await using var host = await TestAgentHost.StartAsync();
+        var writer = new AgentUsageWriter();
+        await using var host = await TestAgentHost.StartAsync(azure: true, configureServices: writer.Register);
+        var credential = AgentUsageWriter.Credential;
         var turns = 0;
         host.Gateway.Respond = call => call.Endpoint.AbsolutePath.EndsWith("/api/decisions", StringComparison.Ordinal)
-            ? GatewayFixture.Reply("""{"answers":{"agent":{"type":"choice","choice":"agent-1"}}}""")
-            : ++turns <= 2 ? GatewayFixture.Complete(call, [new { type = "function_call", id = "fc_fixture", call_id = CallId, name = "weather", arguments = WeatherArgs }])
-            : GatewayFixture.Text(call, "Decision winner completed");
+            ? GatewayFixture.Reply("""{"answers":{"agent":{"type":"choice","choice":"agent-1"}},"usage":{"inputTokens":20,"outputTokens":1}}""")
+            : ++turns <= 2 ? GatewayFixture.ReplyResult(call, $$"""
+                {"id":"resp_{{turns}}","status":"completed","usage":{"input_tokens":5,"output_tokens":2},
+                 "output":[{"type":"function_call","id":"fc_fixture","call_id":"{{CallId}}","name":"weather","arguments":{{JsonSerializer.Serialize(WeatherArgs)}}}]}
+                """)
+            : GatewayFixture.ReplyResult(call, GatewayFixture.Completed.Replace("Hello there", "Decision winner completed"));
         var tools = chat ? """, "tools":[{"type":"function","function":{"name":"weather"}}]"""
             : """, "tools":[{"name":"weather","input_schema":{"type":"object"}}]""";
         using var initial = await SendAsync(host, chat, WithoutModel(chat,
-            """, "models":["GreetingAgent","ReviewAgent"], "workflow_type":"decisions", "workflow_metadata":{"decisions":{"model":"openai/router"}}""" + tools));
+            """, "models":["GreetingAgent","ReviewAgent"], "workflow_type":"decisions", "workflow_metadata":{"decisions":{"model":"openai/router"}}""" + tools), credential);
         var first = await Token(initial);
-        using var second = await SendAsync(host, chat, Resume(chat, first, CallId, false));
-        using var completed = await SendAsync(host, chat, Resume(chat, await Token(second), CallId, false));
+        var initialUsage = await writer.ReadAsync();
+        Assert.Equal("ReviewAgent", initialUsage.Model);
+        Assert.Equal("openai", initialUsage.Provider);
+        Assert.Equal(25L, initialUsage.InputTokens);
+        Assert.Equal(3L, initialUsage.OutputTokens);
+        using var second = await SendAsync(host, chat, Resume(chat, first, CallId, false), credential);
+        using var completed = await SendAsync(host, chat, Resume(chat, await Token(second), CallId, false), credential);
         Assert.Equal(HttpStatusCode.OK, completed.StatusCode);
         Assert.Contains("Decision winner completed", await completed.Content.ReadAsStringAsync());
         Assert.Single(host.Gateway.Calls, call => call.Endpoint.AbsolutePath.EndsWith("/api/decisions", StringComparison.Ordinal));
         Assert.All(host.Gateway.Calls.Where(call => call.Endpoint.AbsolutePath.EndsWith("/v1/responses", StringComparison.Ordinal)),
             call => Assert.Equal("openai/review", call.Body.GetProperty("model").GetString()));
         Assert.Equal(3, turns);
+        foreach (var usage in new[] { await writer.ReadAsync(), await writer.ReadAsync() })
+        {
+            Assert.Equal("ReviewAgent", usage.Model);
+            Assert.Equal(5L, usage.InputTokens);
+            Assert.Equal(2L, usage.OutputTokens);
+        }
+        Assert.False(writer.HasRows);
 
         static async Task<string> Token(HttpResponseMessage reply)
         {
@@ -352,10 +369,10 @@ public sealed class AgentProtocolEndpointTests
         Assert.Contains("It is sunny.", await second.Content.ReadAsStringAsync());
         Assert.Equal(2, host.Gateway.Calls.Count);
         var replay = host.Gateway.Calls.Last().Body.GetProperty("input").EnumerateArray().ToArray();
-        var callItem = Assert.Single(replay.Where(item => item.GetProperty("type").GetString() == "function_call"));
+        var callItem = Assert.Single(replay, item => item.GetProperty("type").GetString() == "function_call");
         Assert.Equal(id, callItem.GetProperty("call_id").GetString());
         Assert.Equal(WeatherArgs, callItem.GetProperty("arguments").GetString());
-        var result = Assert.Single(replay.Where(item => item.GetProperty("type").GetString() == "function_call_output"));
+        var result = Assert.Single(replay, item => item.GetProperty("type").GetString() == "function_call_output");
         Assert.Equal(id, result.GetProperty("call_id").GetString());
         Assert.Equal("sunny", result.GetProperty("output").GetString());
     }

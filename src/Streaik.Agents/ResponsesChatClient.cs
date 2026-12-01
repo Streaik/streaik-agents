@@ -9,7 +9,7 @@ using Streaik.Tools;
 
 namespace Streaik.Agents;
 
-internal sealed class ResponsesChatClient(HttpClient gateway, AgentModel model, IReadOnlyDictionary<string, string>? headers,
+internal sealed class ResponsesChatClient(HttpClient gateway, string agentId, AgentModel model, IReadOnlyDictionary<string, string>? headers,
     ChatOptions? defaults = null, AgentRunAccounting? accounting = null, HostedToolTurn? hosted = null,
     HostedToolDefinition[]? gatewayTools = null, ResponseToolDefinition[]? nativeTools = null, AgentMcpApprovals? approvals = null,
     bool reportHostedActivity = false, bool standardProtocol = false) : IChatClient
@@ -237,7 +237,7 @@ internal sealed class ResponsesChatClient(HttpClient gateway, AgentModel model, 
 
     private void AccountFor(ResponseResult result, ref UsageDetails? total)
     {
-        accounting?.Observe(result);
+        accounting?.Observe(agentId, AgentRuntime.GetProvider(model), result);
         if (GetUsage(result) is { } usage) (total ??= new UsageDetails()).Add(usage);
     }
 

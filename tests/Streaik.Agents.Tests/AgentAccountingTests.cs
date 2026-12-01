@@ -14,7 +14,8 @@ public sealed class AgentAccountingTests
     public async Task Sums_decision_cost_without_decision_usage_and_measures_only_agent_timing(string endpoint, bool stream)
     {
         var clock = new StepClock();
-        await using var host = await TestAgentHost.StartAsync(clock: clock);
+        var writer = new AgentUsageWriter();
+        await using var host = await TestAgentHost.StartAsync(azure: true, clock: clock, configureServices: writer.Register);
         var completed = JsonNode.Parse(GatewayFixture.Completed)!;
         completed["metadata"] = JsonNode.Parse("""{"gateway":{"cost":"0.125","ttft":999,"tps":999},"unrelated":true}""");
         completed["usage"]!["input_tokens_details"] = JsonNode.Parse("""{"cached_tokens":2,"cache_write_tokens":1}""");
@@ -28,7 +29,7 @@ public sealed class AgentAccountingTests
                 var (question, choice, cost) = agentChoice ? ("agent", "agent-0", "0.25") : ("model", "openai/second", "0.5");
                 return GatewayFixture.Reply($$$"""
                     {"answers":{"{{{question}}}":{"type":"choice","choice":"{{{choice}}}"}},
-                     "usage":{"promptTokens":100,"completionTokens":200,"totalTokens":300},
+                     "usage":{"inputTokens":100,"outputTokens":200},
                      "providerMetadata":{"gateway":{"cost":{{{cost}}}},"other":{"used":true}} }
                     """);
             }
@@ -44,13 +45,13 @@ public sealed class AgentAccountingTests
         var body = RequestBody(endpoint, stream);
         body.Remove("model");
         body["agents"] = JsonNode.Parse("""
-            [{"name":"Selected","models":[{"id":"openai/model-router","type":"decision"},
+            [{"name":"Selected","models":[{"id":"anthropic/model-router","type":"decision"},
               {"id":"openai/first","type":"language"},{"id":"openai/second","type":"language"}]},
              {"name":"Unused","model":{"id":"openai/unused"}}]
             """);
         body[chat ? "workflowType" : "workflow_type"] = "decisions";
-        body[chat ? "workflowMetadata" : "workflow_metadata"] = JsonNode.Parse("""{"decisions":{"model":"openai/agent-router"}}""");
-        using var request = TestAgentHost.Post(endpoint, body, "answer-key");
+        body[chat ? "workflowMetadata" : "workflow_metadata"] = JsonNode.Parse("""{"decisions":{"model":"anthropic/agent-router"}}""");
+        using var request = TestAgentHost.Post(endpoint, body, AgentUsageWriter.Credential);
         using var response = await host.Client.SendAsync(request);
         var wire = await response.Content.ReadAsStringAsync();
         Assert.True(response.IsSuccessStatusCode, wire);
@@ -72,6 +73,17 @@ public sealed class AgentAccountingTests
         Assert.Equal(stream ? 6d : null, (double?)gateway["ttft"]);
         Assert.Equal(stream ? 1d : null, (double?)gateway["tps"]);
         Assert.Equal(stream ? 3 : 1, gateway.Count);
+
+        var rows = new[] { await writer.ReadAsync(), await writer.ReadAsync() };
+        Assert.All(rows, row => Assert.Equal("Selected", row.Model));
+        var routing = Assert.Single(rows, row => row.Provider == "anthropic");
+        Assert.Equal(200L, routing.InputTokens);
+        Assert.Equal(400L, routing.OutputTokens);
+        Assert.Equal(0.75m, routing.Cost);
+        var answer = Assert.Single(rows, row => row.Provider == "openai");
+        Assert.Equal(5L, answer.InputTokens);
+        Assert.Equal(2L, answer.OutputTokens);
+        Assert.Equal(0.125m, answer.Cost);
     }
 
     [Theory]

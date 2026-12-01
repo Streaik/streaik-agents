@@ -36,7 +36,8 @@ internal sealed class TestAgentHost(WebApplication app, HttpClient client, Gatew
     public GatewayFixture Gateway { get; } = gateway;
 
     public static async Task<TestAgentHost> StartAsync(bool azure = false, IAgentSource? extraSource = null, HostedToolAccess? mcp = null,
-        string? signingSecret = "test-agent-tool-signing-key", TimeProvider? clock = null)
+        string? signingSecret = "test-agent-tool-signing-key", TimeProvider? clock = null,
+        Action<IServiceCollection>? configureServices = null)
     {
         var builder = WebApplication.CreateSlimBuilder();
         builder.Logging.ClearProviders();
@@ -82,6 +83,7 @@ internal sealed class TestAgentHost(WebApplication app, HttpClient client, Gatew
         }
         builder.Services.AddSingleton<IAgentSource, TestAgentSource>();
         if (extraSource is not null) builder.Services.AddSingleton(extraSource);
+        configureServices?.Invoke(builder.Services);
 
         var app = builder.Build();
         if (azure) app.MapAzureAuthAgents();
@@ -98,8 +100,9 @@ internal sealed class TestAgentHost(WebApplication app, HttpClient client, Gatew
         }, fixture);
     }
 
-    public static string Token(string user, string scope = "access_as_user") => new JwtSecurityTokenHandler().WriteToken(new JwtSecurityToken(
-        Issuer, Audience, [new Claim("sub", user), new Claim("scp", scope)], expires: DateTime.UtcNow.AddMinutes(5),
+    public static string Token(string user, string scope = "access_as_user", IEnumerable<Claim>? extraClaims = null) =>
+        new JwtSecurityTokenHandler().WriteToken(new JwtSecurityToken(
+        Issuer, Audience, [new Claim("sub", user), new Claim("scp", scope), .. (extraClaims ?? [])], expires: DateTime.UtcNow.AddMinutes(5),
         signingCredentials: new SigningCredentials(SigningKey, SecurityAlgorithms.HmacSha256)));
 
     public static HttpRequestMessage Post(string path, object body, string? credential = null)
