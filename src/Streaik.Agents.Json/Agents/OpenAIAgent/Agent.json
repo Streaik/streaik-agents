@@ -3,9 +3,10 @@
     "description": "Has access to all OpenAI capabilities.",
     "instructions": "You are OpenAIAgent. If a container is present, outputs from image generation calls are automatically uploaded to the container.",
     "owned_by": "Provider",
+    "transport": "/v1/responses",
     "models": [
         {
-            "id": "openai/gpt-6.1-sol",
+            "id": "openai/gpt-6.2-sol",
             "providerHeaders": {
                 "OpenAI-Beta": "responses_multi_agent=v1"
             },
