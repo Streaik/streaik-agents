@@ -345,8 +345,9 @@ public sealed class AgentEndpointTests
     }
 
     [Theory]
-    [InlineData("v1/messages")]
-    [InlineData("v1/chat/completions")]
+    [InlineData("messages")]
+    [InlineData("https://example.test/v1/chat/completions")]
+    [InlineData("v1/messages?stream=true")]
     [InlineData("")]
     public async Task Unsupported_transports_are_rejected_before_streaming_or_inference(string transport)
     {

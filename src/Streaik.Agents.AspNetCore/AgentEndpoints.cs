@@ -263,6 +263,8 @@ public static class AgentEndpoints
                     (429, "rate_limit_exceeded", "The gateway rate limit was reached."),
                 ResponsesHttpException { StatusCode: { } statusCode } when (int)statusCode is >= 400 and <= 599 =>
                     ((int)statusCode, "upstream_error", "The gateway rejected the agent request."),
+                AgentGatewayHttpException { StatusCode: { } statusCode } when (int)statusCode is >= 400 and <= 599 =>
+                    ((int)statusCode, "upstream_error", "The gateway rejected the agent request."),
                 AgentRequestException invalid => (400, invalid.Code, invalid.Message),
                 OperationCanceledException => (504, "upstream_timeout", "The gateway did not respond in time."),
                 _ => (502, "upstream_error", "The gateway could not complete the agent run.")
@@ -270,6 +272,7 @@ public static class AgentEndpoints
             var message = upstream switch
             {
                 ResponsesHttpException http => http.Diagnostic ?? fallback,
+                AgentGatewayHttpException http => http.Diagnostic ?? fallback,
                 AgentUpstreamStreamException streamError => streamError.Diagnostic ?? fallback,
                 _ => fallback
             };
@@ -285,7 +288,7 @@ public static class AgentEndpoints
 
     private static Exception? FindUpstreamFailure(Exception error, int depth = 0) => error switch
     {
-        ResponsesHttpException or AgentUpstreamStreamException or AgentRequestException => error,
+        ResponsesHttpException or AgentGatewayHttpException or AgentUpstreamStreamException or AgentRequestException => error,
         AggregateException { InnerExceptions.Count: 1 } aggregate when depth < 8 => FindUpstreamFailure(aggregate.InnerExceptions[0], depth + 1),
         not AggregateException when depth < 8 && error.InnerException is { } inner => FindUpstreamFailure(inner, depth + 1),
         _ => null

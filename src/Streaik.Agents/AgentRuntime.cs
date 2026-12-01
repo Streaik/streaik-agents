@@ -31,14 +31,18 @@ public sealed partial class AgentRuntime(HttpClient gateway, HostedToolAccess? h
         if (HasId(agent.Model)) _ = GetProvider(agent.Model);
         if (models.All(model => model.Type == "decision") && agent.Model is not { Id.Length: > 0, Type: not "decision" })
             throw new AgentRequestException("An agent needs an answer model; decision models only select an answer model.");
-        _ = GetTransport(agent);
-        _ = AgentHostedTools.Read(agent);
+        var transport = GetTransport(agent);
+        var tools = AgentHostedTools.Read(agent);
+        if (transport != Agent.DefaultTransport && (tools.Server.Length != 0 || tools.NativeMcp.Length != 0))
+            throw NativeGatewayProtocol.Unsupported("Gateway-hosted tools and provider-executed MCP require the Responses transport.");
     }
 
-    private static string GetTransport(Agent agent) => agent.Transport switch
+    internal static string GetTransport(Agent agent) => agent.Transport switch
     {
-        null or "responses" or Agent.DefaultTransport => Agent.DefaultTransport,
-        _ => throw new AgentRequestException("Unsupported agent 'transport'. Only 'v1/responses' is supported.", "unsupported_transport")
+        null or "responses" or Agent.DefaultTransport or "/v1/responses" => Agent.DefaultTransport,
+        MessagesGatewayProtocol.Path or "/v1/messages" => MessagesGatewayProtocol.Path,
+        ChatCompletionsGatewayProtocol.Path or "/v1/chat/completions" => ChatCompletionsGatewayProtocol.Path,
+        _ => throw new AgentRequestException("Unsupported agent 'transport'. Use 'v1/responses', 'v1/messages', or 'v1/chat/completions'.", "unsupported_transport")
     };
 
     public async Task<AgentResponse> RunAsync(Agent definition, IEnumerable<ChatMessage> messages,
@@ -86,6 +90,10 @@ public sealed partial class AgentRuntime(HttpClient gateway, HostedToolAccess? h
         {
             Agent.DefaultTransport => new ResponsesChatClient(gateway, target.Model, target.Headers, defaults, accounting,
                 turn, target.Tools.Server, target.Tools.NativeMcp, approvals, reportHostedActivity, standardProtocol),
+            MessagesGatewayProtocol.Path => new NativeGatewayChatClient(new MessagesGatewayProtocol(), gateway, target, defaults,
+                accounting, turn, approvals?.Execution, reportHostedActivity),
+            ChatCompletionsGatewayProtocol.Path => new NativeGatewayChatClient(new ChatCompletionsGatewayProtocol(), gateway, target, defaults,
+                accounting, turn, approvals?.Execution, reportHostedActivity),
             _ => throw new InvalidOperationException("Agent transport was not registered.")
         };
         var agentOptions = standardProtocol ? defaults?.Clone() ?? new ChatOptions() : new ChatOptions();

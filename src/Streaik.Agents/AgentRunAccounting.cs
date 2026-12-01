@@ -13,13 +13,15 @@ internal sealed class AgentRunAccounting
     private decimal? _cost;
     private bool _costOverflow;
 
-    public void Observe(ResponseResult result)
+    public void Observe(ResponseResult result) => Observe(result.NormalizedUsage,
+        result.Metadata?.GetValueOrDefault("gateway") is JsonElement value ? value : default);
+
+    public void Observe(ResponseUsage? usage, JsonElement gateway)
     {
-        var gateway = result.Metadata?.GetValueOrDefault("gateway") is JsonElement value ? value : default;
         lock (_gate)
         {
             AddCost(gateway);
-            if (result.NormalizedUsage is not { } usage) return;
+            if (usage is null) return;
             Add(ref _input, usage.InputTokens);
             Add(ref _output, usage.OutputTokens);
             Add(ref _total, usage.TotalTokens);

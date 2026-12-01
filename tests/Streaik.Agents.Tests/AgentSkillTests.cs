@@ -16,6 +16,47 @@ public sealed class AgentSkillTests
     private const string RemoteInstructions = "Use the notes from the reference.";
     private const string ResourceText = "Checklist reference content.";
 
+    [Theory]
+    [InlineData("v1/messages", false)]
+    [InlineData("v1/messages", true)]
+    [InlineData("v1/chat/completions", false)]
+    [InlineData("v1/chat/completions", true)]
+    public async Task Local_skills_continue_on_the_selected_native_transport(string transport, bool stream)
+    {
+        await using var host = await TestAgentHost.StartAsync();
+        var calls = 0;
+        host.Gateway.Respond = call => ++calls == 1
+            ? GatewayFixture.Native(call, tool: "streaik_activate_skill", arguments: "{\"skill_id\":\"planning\"}")
+            : GatewayFixture.Native(call, "Skill run complete");
+        using var request = TestAgentHost.Post(stream ? Chat : Responses, new
+        {
+            agent = new { name = "NativeSkill", transport, model = new { id = "openai/test" }, tools = new[]
+            {
+                new { type = "skills", skills = new[] { Inline(Bundle("planning", "Plan.", InlineInstructions)) } }
+            } },
+            stream, input = stream ? null : "Make a plan.",
+            messages = stream ? new[] { new { id = "u", role = "user", parts = new[] { new { type = "text", text = "Make a plan." } } } } : null
+        }, "answer-key");
+        using var response = await host.Client.SendAsync(request);
+        var wire = await response.Content.ReadAsStringAsync();
+        Assert.True(response.IsSuccessStatusCode, wire);
+        if (stream)
+        {
+            Assert.Contains("Skill run", wire);
+            Assert.Contains(" complete", wire);
+            Assert.Contains("tool-output-available", wire);
+        }
+        else Assert.Contains("Skill run complete", wire);
+        var upstream = host.Gateway.Calls.ToArray();
+        Assert.Equal(2, upstream.Length);
+        Assert.All(upstream, call => Assert.Equal($"/base/{transport}", call.Endpoint.AbsolutePath));
+        Assert.Contains(InlineInstructions, upstream[1].Body.GetProperty("messages").GetRawText());
+        Assert.Contains("call_native", upstream[1].Body.GetProperty("messages").GetRawText());
+        var usage = AgentAccountingTests.Terminal(wire, chat: stream, stream: stream);
+        Assert.Equal(16, (int?)usage["usage"]![stream ? "totalTokens" : "total_tokens"]);
+        Assert.Equal(0.008m, (decimal?)usage[stream ? "providerMetadata" : "metadata"]!["gateway"]!["cost"]);
+    }
+
     [Fact]
     public async Task Gateway_execution_uses_the_same_tools_array_without_loading_the_reference_on_the_agent()
     {

@@ -1,0 +1,261 @@
+using System.Net;
+using System.Text.Json;
+using Microsoft.Extensions.AI;
+
+namespace Streaik.Agents.Tests;
+
+public sealed class AgentGatewayTransportTests
+{
+    private const string Messages = "v1/messages";
+    private const string Completions = "v1/chat/completions";
+    private const string Responses = "/v1/responses";
+    private const string Key = "fixture-provider-secret";
+
+    [Theory]
+    [InlineData(Messages, false)]
+    [InlineData("/v1/messages", true)]
+    [InlineData(Completions, false)]
+    [InlineData("/v1/chat/completions", true)]
+    public async Task Responses_ingress_uses_the_selected_native_transport_and_counts_one_round(string transport, bool stream)
+    {
+        await using var host = await TestAgentHost.StartAsync();
+        host.Gateway.Respond = call => GatewayFixture.Native(call);
+        var messages = transport.EndsWith(Messages, StringComparison.Ordinal);
+        var provider = messages ? "anthropic" : "openai";
+        using var request = TestAgentHost.Post(Responses, new
+        {
+            agent = new { name = "Inline", transport, instructions = "Agent instructions", model = new { id = $"{provider}/test", providerMetadata = new
+                { model = "other/secret", stream = !stream, store = true, max_tokens = 999, top_p = 0.8 } } },
+            instructions = "Caller instructions", max_output_tokens = 123, stream,
+            input = new[] { new { role = "user", content = "Q1" }, new { role = "assistant", content = "A1" }, new { role = "user", content = "Q2" } }
+        }, Key);
+        request.Headers.Add("x-mistral-key", "other-provider-key");
+        using var response = await host.Client.SendAsync(request);
+        var wire = await response.Content.ReadAsStringAsync();
+        Assert.True(response.IsSuccessStatusCode, wire);
+        var result = AgentAccountingTests.Terminal(wire, chat: false, stream: stream);
+        Assert.Contains("Hello there", result.ToJsonString());
+        Assert.Equal(6, (int?)result["usage"]!["input_tokens"]);
+        Assert.Equal(2, (int?)result["usage"]!["output_tokens"]);
+        Assert.Equal(8, (int?)result["usage"]!["total_tokens"]);
+        Assert.Equal(2, (int?)result["usage"]!["input_tokens_details"]!["cached_tokens"]);
+        Assert.Equal(1, (int?)result["usage"]!["input_tokens_details"]!["cache_write_tokens"]);
+        Assert.Equal(0.004m, (decimal?)result["metadata"]!["gateway"]!["cost"]);
+        var upstream = Assert.Single(host.Gateway.Calls);
+        Assert.Equal($"/base/{transport.TrimStart('/')}", upstream.Endpoint.AbsolutePath);
+        Assert.Equal(Key, upstream.Headers[$"x-{provider}-key"]);
+        Assert.False(upstream.Headers.ContainsKey("x-mistral-key"));
+        Assert.Equal($"{provider}/test", upstream.Body.GetProperty("model").GetString());
+        Assert.Equal(stream, upstream.Body.GetProperty("stream").GetBoolean());
+        Assert.Equal(123, upstream.Body.GetProperty(messages ? "max_tokens" : "max_completion_tokens").GetInt32());
+        Assert.Equal(0.8, upstream.Body.GetProperty("top_p").GetDouble());
+        Assert.Contains("Agent instructions", upstream.Body.GetRawText());
+        Assert.Contains("Caller instructions", upstream.Body.GetRawText());
+        var turns = upstream.Body.GetProperty("messages").EnumerateArray().ToArray();
+        Assert.Equal(new[] { "user", "assistant", "user" }, turns.Where(turn => turn.GetProperty("role").GetString() != "system")
+            .Select(turn => turn.GetProperty("role").GetString()));
+        if (messages)
+        {
+            Assert.Equal("2023-06-01", upstream.Headers["anthropic-version"]);
+            Assert.Contains("Caller instructions", upstream.Body.GetProperty("system").GetRawText());
+            Assert.False(upstream.Body.TryGetProperty("store", out _));
+        }
+        else
+        {
+            Assert.False(upstream.Body.GetProperty("store").GetBoolean());
+            Assert.False(upstream.Body.TryGetProperty("max_tokens", out _));
+            if (stream) Assert.True(upstream.Body.GetProperty("stream_options").GetProperty("include_usage").GetBoolean());
+        }
+    }
+
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    public async Task Caller_tool_history_and_returned_calls_cross_native_protocols(bool outboundMessages, bool stream)
+    {
+        await using var host = await TestAgentHost.StartAsync();
+        host.Gateway.Respond = call => GatewayFixture.Native(call, tool: "weather");
+        var body = outboundMessages ? $$$"""
+            {"agent":{"name":"Inline","transport":"v1/messages","model":{"id":"openai/test"}},"stream":{{{(stream ? "true" : "false")}}},
+             "messages":[{"role":"developer","content":"Developer note"},{"role":"user","content":"Forecast?"},
+              {"role":"assistant","tool_calls":[{"id":"call_prior","type":"function","function":{"name":"weather","arguments":"{}"}}]},
+              {"role":"tool","tool_call_id":"call_prior","content":"Clear"},{"role":"user","content":"Tomorrow?"}],
+             "tools":[{"type":"function","function":{"name":"weather"}}],"tool_choice":{"type":"function","function":{"name":"weather"}},"parallel_tool_calls":false}
+            """ : $$$"""
+            {"agent":{"name":"Inline","transport":"v1/chat/completions","model":{"id":"openai/test"}},"max_tokens":127,"stream":{{{(stream ? "true" : "false")}}},
+             "system":"Developer note","messages":[{"role":"user","content":"Forecast?"},
+              {"role":"assistant","content":[{"type":"text","text":"Checking"},{"type":"tool_use","id":"call_prior","name":"weather","input":{}}]},
+              {"role":"user","content":[{"type":"tool_result","tool_use_id":"call_prior","content":"Clear"},{"type":"text","text":"Tomorrow?"}]}],
+             "tools":[{"name":"weather","input_schema":{"type":"object"}}],"tool_choice":{"type":"tool","name":"weather","disable_parallel_tool_use":true}}
+            """;
+        using var request = TestAgentHost.Post(outboundMessages ? "/" + Completions : "/" + Messages, Parse(body), Key);
+        using var response = await host.Client.SendAsync(request);
+        var wire = await response.Content.ReadAsStringAsync();
+        Assert.True(response.IsSuccessStatusCode, wire);
+        Assert.Contains("call_native", wire);
+        Assert.Contains("Lyon", wire);
+        Assert.Contains(outboundMessages ? "\"finish_reason\":\"tool_calls\"" : "\"stop_reason\":\"tool_use\"", wire);
+        var sent = Assert.Single(host.Gateway.Calls).Body;
+        var turns = sent.GetProperty("messages").EnumerateArray().ToArray();
+        if (outboundMessages)
+        {
+            Assert.Equal(4096, sent.GetProperty("max_tokens").GetInt32());
+            Assert.Contains("Developer note", sent.GetProperty("system").GetRawText());
+            var blocks = turns[^1].GetProperty("content").EnumerateArray().ToArray();
+            Assert.Equal("call_prior", blocks[0].GetProperty("tool_use_id").GetString());
+            Assert.Equal("Tomorrow?", blocks[1].GetProperty("text").GetString());
+            Assert.True(sent.GetProperty("tool_choice").GetProperty("disable_parallel_tool_use").GetBoolean());
+        }
+        else
+        {
+            Assert.Equal(127, sent.GetProperty("max_completion_tokens").GetInt32());
+            Assert.Equal("Checking", turns[^3].GetProperty("content").GetString());
+            Assert.Equal("call_prior", turns[^3].GetProperty("tool_calls")[0].GetProperty("id").GetString());
+            Assert.Equal("call_prior", turns[^2].GetProperty("tool_call_id").GetString());
+            Assert.False(sent.GetProperty("parallel_tool_calls").GetBoolean());
+        }
+    }
+
+    [Fact]
+    public async Task Mixed_transport_workflow_resumes_the_same_native_tool_turn()
+    {
+        await using var host = await TestAgentHost.StartAsync();
+        host.Gateway.Respond = call => call.Endpoint.AbsolutePath == "/base/v1/messages"
+            ? call.Body.GetRawText().Contains("tool_result", StringComparison.Ordinal) ? GatewayFixture.Native(call, "Draft after tool") : GatewayFixture.Native(call, tool: "weather")
+            : GatewayFixture.Native(call, "Review complete");
+        using var start = TestAgentHost.Post("/" + Completions, Parse("""
+            {"agents":[{"name":"Draft","transport":"v1/messages","model":{"id":"openai/draft"}},
+                        {"name":"Review","transport":"v1/chat/completions","model":{"id":"openai/review"}}],
+             "workflow_type":"sequential","messages":[{"role":"user","content":"What is the forecast?"}],
+             "tools":[{"type":"function","function":{"name":"weather"}}]}
+            """), Key);
+        using var first = await host.Client.SendAsync(start);
+        var paused = await first.Content.ReadAsStringAsync();
+        Assert.True(first.IsSuccessStatusCode, paused);
+        var token = Parse(paused).GetProperty("workflow_continuation").GetString();
+        Assert.Contains("call_native", paused);
+        Assert.Single(host.Gateway.Calls);
+
+        using var resume = TestAgentHost.Post("/" + Completions, new { workflow_continuation = token,
+            messages = new[] { new { role = "tool", tool_call_id = "call_native", content = "Clear" } } }, Key);
+        using var final = await host.Client.SendAsync(resume);
+        var wire = await final.Content.ReadAsStringAsync();
+        Assert.True(final.IsSuccessStatusCode, wire);
+        Assert.Contains("Review complete", wire);
+        Assert.DoesNotContain("workflow_continuation", wire);
+        var calls = host.Gateway.Calls.ToArray();
+        Assert.Equal(new[] { "/base/v1/messages", "/base/v1/messages", "/base/v1/chat/completions" }, calls.Select(call => call.Endpoint.AbsolutePath));
+        Assert.Contains("Clear", calls[1].Body.GetRawText());
+        Assert.All(calls, call => Assert.False(call.Body.TryGetProperty("workflow_continuation", out _)));
+    }
+
+    [Theory]
+    [InlineData(Messages)]
+    [InlineData(Completions)]
+    public async Task Terminal_markers_are_required_and_errors_are_sanitized(string transport)
+    {
+        await using var host = await TestAgentHost.StartAsync();
+        var error = new { type = "error", error = new { type = "api_error", message = $"Rejected credential {Key}" } };
+        host.Gateway.Respond = call => GatewayFixture.Native(call, terminate: false);
+        using (var response = await SendResponsesAsync(host, transport, stream: true))
+        {
+            var text = await response.Content.ReadAsStringAsync();
+            Assert.Contains("response.failed", text);
+            Assert.DoesNotContain("response.completed", text);
+        }
+        host.Gateway.Respond = call => GatewayFixture.Reply(GatewayFixture.Frame(error, transport == Messages ? "error" : null), stream: true);
+        using (var response = await SendResponsesAsync(host, transport, stream: true))
+        {
+            Assert.Equal(HttpStatusCode.BadGateway, response.StatusCode);
+            var body = await response.Content.ReadAsStringAsync();
+            Assert.Contains("Rejected credential [redacted]", body);
+            Assert.DoesNotContain(Key, body);
+        }
+        host.Gateway.Respond = call => GatewayFixture.Reply(JsonSerializer.Serialize(error), status: HttpStatusCode.TooManyRequests);
+        using (var response = await SendResponsesAsync(host, transport, stream: false))
+        {
+            Assert.Equal(HttpStatusCode.TooManyRequests, response.StatusCode);
+            Assert.DoesNotContain(Key, await response.Content.ReadAsStringAsync());
+        }
+        Assert.All(host.Gateway.Calls, call => Assert.Equal($"/base/{transport}", call.Endpoint.AbsolutePath));
+    }
+
+    [Theory]
+    [InlineData(Messages)]
+    [InlineData(Completions)]
+    public async Task Gateway_call_honors_runtime_cancellation(string transport)
+    {
+        using var handler = new GatewayFixture();
+        using var gateway = new HttpClient(handler) { BaseAddress = new Uri("https://gateway.example.test/base/") };
+        using var cancel = new CancellationTokenSource();
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        handler.RespondAsync = async (_, ct) =>
+        {
+            entered.SetResult();
+            await Task.Delay(Timeout.InfiniteTimeSpan, ct);
+            throw new InvalidOperationException("Expected cancellation.");
+        };
+        var runtime = new AgentRuntime(gateway);
+        var run = runtime.RunAsync(new Agent { Name = "Inline", Transport = transport, Model = new AgentModel { Id = "openai/test", Type = "language" } },
+            [new ChatMessage(ChatRole.User, "Test")], cancellationToken: cancel.Token);
+        try { await entered.Task.WaitAsync(TimeSpan.FromSeconds(5)); }
+        finally { await cancel.CancelAsync(); }
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(async () => { await run; });
+        Assert.Single(handler.Calls);
+    }
+
+    [Theory]
+    [InlineData(Messages)]
+    [InlineData(Completions)]
+    public async Task Invalid_tool_arguments_are_not_dispatched_and_length_is_preserved(string transport)
+    {
+        await using var host = await TestAgentHost.StartAsync();
+        var body = Parse($$"""
+            {"agent":{"name":"Inline","transport":"{{transport}}","model":{"id":"openai/test"}},"stream":true,
+             "messages":[{"role":"user","content":"Forecast?"}],"tools":[{"type":"function","function":{"name":"weather"}}]}
+            """);
+        host.Gateway.Respond = call => GatewayFixture.Native(call, tool: "weather", arguments: "{\"city\":");
+        using (var request = TestAgentHost.Post("/" + Completions, body, Key))
+        using (var response = await host.Client.SendAsync(request))
+        {
+            Assert.Equal(HttpStatusCode.BadGateway, response.StatusCode);
+            Assert.DoesNotContain("call_native", await response.Content.ReadAsStringAsync());
+        }
+        host.Gateway.Respond = call => GatewayFixture.Native(call, limit: true);
+        using (var request = TestAgentHost.Post("/" + Completions, body, Key))
+        using (var response = await host.Client.SendAsync(request))
+        {
+            Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+            Assert.Contains("\"finish_reason\":\"length\"", await response.Content.ReadAsStringAsync());
+        }
+        Assert.Equal(2, host.Gateway.Calls.Count);
+    }
+
+    [Theory]
+    [InlineData(Messages)]
+    [InlineData(Completions)]
+    public async Task Responses_only_tools_are_rejected_without_gateway_calls(string transport)
+    {
+        await using var host = await TestAgentHost.StartAsync();
+        using var request = TestAgentHost.Post(Responses, Parse($$"""
+            {"agent":{"name":"Inline","transport":"{{transport}}","model":{"id":"openai/test"},
+              "tools":[{"type":"mcp","execution":"provider","server_label":"fixture","server_url":"https://example.test/mcp"}]},
+             "input":"Test","stream":true}
+            """), Key);
+        using var response = await host.Client.SendAsync(request);
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+        Assert.Contains("unsupported_transport_feature", await response.Content.ReadAsStringAsync());
+        Assert.Empty(host.Gateway.Calls);
+    }
+
+    private static async Task<HttpResponseMessage> SendResponsesAsync(TestAgentHost host, string transport, bool stream)
+    {
+        using var request = TestAgentHost.Post(Responses,
+            new { agent = new { name = "Inline", transport, model = new { id = "openai/test" } }, input = "Test", stream }, Key);
+        return await host.Client.SendAsync(request);
+    }
+
+    private static JsonElement Parse(string json) => JsonSerializer.Deserialize<JsonElement>(json);
+}

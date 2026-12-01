@@ -82,6 +82,8 @@ internal sealed record AgentInput(IReadOnlyList<Agent> Agents, AgentWorkflow Wor
         if (replies.Length > 0)
         {
             if (mcp is null) throw new AgentRequestException("MCP approval continuation is only supported in single-agent runs.");
+            if (AgentRuntime.GetTransport(agents[0]) != Agent.DefaultTransport)
+                throw NativeGatewayProtocol.Unsupported("Native MCP approval history requires the Responses transport.");
             mcp.ValidateNative(replies);
         }
         return new AgentInput(agents, workflow, validated, request.Stream == true, new ChatOptions

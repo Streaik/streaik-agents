@@ -3,6 +3,7 @@
     "description": "Has access to all common Anthropic capabilities.",
     "instructions": "You are Anthropic Agent.",
     "owned_by": "Provider",
+    "transport": "/v1/messages",
     "model": {
         "id": "anthropic/claude-sonnet-5-5",
         "providerHeaders": {

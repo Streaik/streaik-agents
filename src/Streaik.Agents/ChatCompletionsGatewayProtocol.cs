@@ -1,0 +1,163 @@
+using System.Runtime.CompilerServices;
+using System.Text;
+using System.Text.Json;
+using Microsoft.Extensions.AI;
+using Streaik.ChatCompletions.Models;
+using Streaik.Responses;
+using WireMessage = Streaik.ChatCompletions.Models.ChatMessage;
+
+namespace Streaik.Agents;
+
+internal sealed class ChatCompletionsGatewayProtocol : NativeGatewayProtocol
+{
+    public const string Path = "v1/chat/completions";
+    protected override string Route => Path;
+
+    private static readonly string[] ProviderOptions = ["max_completion_tokens", "max_tokens", "temperature", "top_p", "stop",
+        "frequency_penalty", "presence_penalty", "logit_bias", "seed", "service_tier", "reasoning_effort", "verbosity",
+        "prompt_cache_key", "prompt_cache_retention", "prompt_cache_options", "response_format"];
+
+    protected override HttpContent Encode(NativeRequest input)
+    {
+        var fields = ReadMetadata(input.Model, ProviderOptions);
+        var max = input.Options?.MaxOutputTokens ?? TokenLimit(fields, "max_completion_tokens");
+        var legacy = max is null ? TokenLimit(fields, "max_tokens") : null;
+        if (max is <= 0) throw InvalidOptions();
+        fields.Remove("max_tokens");
+        fields.Remove("max_completion_tokens");
+
+        List<WireMessage> messages = [];
+        if (!string.IsNullOrWhiteSpace(input.Instructions)) messages.Add(new() { Role = "system", Content = new(input.Instructions) });
+        foreach (var message in input.History)
+        {
+            var role = Role(message);
+            var text = string.Concat(message.Contents.OfType<TextContent>().Select(part => part.Text));
+            if (role == "tool")
+            {
+                foreach (var result in message.Contents.OfType<FunctionResultContent>())
+                    messages.Add(new() { Role = "tool", ToolCallId = result.CallId, Content = new(ResultText(result)) });
+                continue;
+            }
+            var calls = message.Contents.OfType<FunctionCallContent>().Select(call => (ChatCompletionToolCall)new ChatCompletionMessageToolCall
+            {
+                Id = call.CallId, Function = new() { Name = call.Name, Arguments = JsonSerializer.Serialize(call.Arguments ?? new Dictionary<string, object?>()) }
+            }).ToArray();
+            if (role == "assistant" && messages.LastOrDefault() is { Role: "assistant" } previous)
+            {
+                if (text.Length > 0) previous.Content = new(previous.Content.Text + text);
+                if (calls.Length > 0) previous.ToolCalls = (previous.ToolCalls ?? []).Concat(calls).ToArray();
+            }
+            else if (text.Length != 0 || calls.Length != 0)
+                messages.Add(new() { Role = role, Content = text.Length > 0 ? new(text) : default, ToolCalls = calls.Length > 0 ? calls : null });
+        }
+
+        return EncodeWithOptions(new ChatCompletionOptions
+        {
+            Model = input.Model.Id!, Messages = messages, Stream = input.Stream, Store = false,
+            StreamOptions = input.Stream ? new StreamOptions { IncludeUsage = true } : null,
+            MaxCompletionTokens = max, MaxTokens = legacy,
+            Temperature = input.Options?.Temperature ?? input.Model.Options?.Temperature, TopP = input.Options?.TopP,
+            Stop = input.Options?.StopSequences is { Count: > 0 } stops ? new ChatCompletionStop(stops) : null,
+            ParallelToolCalls = input.Parallel,
+            Tools = input.Tools.Select(tool => (ChatCompletionToolDefinition)new ChatCompletionTool
+            { Function = new() { Name = tool.Name, Description = tool.Description, Parameters = tool.Schema, Strict = false } }).ToArray(),
+            ToolChoiceOption = input.ToolMode switch
+            {
+                RequiredChatToolMode { RequiredFunctionName: { } name } => new ChatCompletionNamedToolChoice { Function = new() { Name = name } },
+                RequiredChatToolMode => new ChatCompletionToolChoiceMode { Mode = "required" },
+                _ => null // The wire defaults to auto with tools, none without tools.
+            },
+            ResponseFormat = input.Options?.ResponseFormat switch
+            {
+                ChatResponseFormatJson { Schema: { } schema } json => new ChatCompletionResponseFormatJsonSchema
+                { JsonSchema = new() { Name = json.SchemaName ?? "workflow_output", Schema = schema, Description = json.SchemaDescription } },
+                ChatResponseFormatJson => new ChatCompletionResponseFormatJsonObject(),
+                _ => null
+            }
+        }, fields, JsonSerializerOptions.Web);
+    }
+
+    public override NativeRound Decode(JsonElement body)
+    {
+        var response = body.Deserialize<ChatCompletion>(JsonSerializerOptions.Web) ?? throw InvalidReply();
+        var choices = response.Choices?.ToArray();
+        if (choices is not [{ Index: 0, Message: { Role: "assistant", Audio: null, FunctionCall: null } message } choice])
+            throw InvalidReply();
+        var round = new NativeRound
+        {
+            Id = response.Id, Model = response.Model, Text = message.Content ?? message.Refusal ?? string.Empty,
+            Finish = Finish(choice.FinishReason), Usage = Usage(response.Usage),
+            Gateway = response.MetadataExtensions?.GetValueOrDefault("gateway") ?? default
+        };
+        if (round.Finish != ChatFinishReason.Length)
+            foreach (var tool in message.ToolCalls ?? [])
+                round.Calls.Add(tool is ChatCompletionMessageToolCall { Type: "function", Function: { } function } call
+                    ? new(call.Id, function.Name, function.Arguments) : throw InvalidReply());
+        return round;
+    }
+
+    public override async IAsyncEnumerable<string> DecodeStreamAsync(Stream stream, NativeRound round,
+        Func<string?, AgentUpstreamStreamException> failure, [EnumeratorCancellation] CancellationToken ct)
+    {
+        var tools = new SortedDictionary<int, ToolFragments>();
+        await foreach (var data in Frames(stream, ct))
+        {
+            if (data == "[DONE]")
+            {
+                if (round.Finish is null) throw InvalidReply();
+                if (round.Finish != ChatFinishReason.Length)
+                    foreach (var tool in tools.Values)
+                        round.Calls.Add(new(tool.Id.ToString(), tool.Name.ToString(), tool.Arguments.ToString()));
+                yield break;
+            }
+            using var json = JsonDocument.Parse(data);
+            if (HasError(json.RootElement)) throw failure(ErrorMessage(json.RootElement));
+            var chunk = json.RootElement.Deserialize<ChatCompletionUpdate>(JsonSerializerOptions.Web) ?? throw InvalidReply();
+            round.Id ??= chunk.Id;
+            round.Model ??= chunk.Model;
+            if (chunk.Usage is not null) round.Usage = Usage(chunk.Usage);
+            if (chunk.AdditionalProperties?.GetValueOrDefault("metadata") is { ValueKind: JsonValueKind.Object } metadata
+                && metadata.TryGetProperty("gateway", out var gateway)) round.Gateway = gateway;
+
+            foreach (var choice in chunk.Choices ?? [])
+            {
+                if (choice is null || choice.Index != 0 || round.Finish is not null) throw InvalidReply();
+                var delta = choice.Delta;
+                if (delta is { Audio: not null } or { FunctionCall: not null } || delta?.Role is not (null or "assistant")) throw InvalidReply();
+                foreach (var fragment in delta?.ToolCalls ?? [])
+                {
+                    if (fragment is null || fragment.Type is not (null or "function") || fragment.Index < 0) throw InvalidReply();
+                    if (!tools.TryGetValue(fragment.Index, out var tool)) tools.Add(fragment.Index, tool = new());
+                    tool.Id.Append(fragment.Id);
+                    tool.Name.Append(fragment.Function?.Name);
+                    tool.Arguments.Append(fragment.Function?.Arguments);
+                }
+                if (choice.FinishReason is { } reason) round.Finish = Finish(reason);
+                if ((delta?.Content ?? delta?.Refusal) is { Length: > 0 } text) yield return text;
+            }
+        }
+        throw InvalidReply(); // EOF is not the gateway's terminal marker (including after a finish chunk).
+    }
+
+    private static ResponseUsage? Usage(ChatCompletionUsage? usage) => usage is null ? null : new()
+    {
+        InputTokens = usage.PromptTokens, OutputTokens = usage.CompletionTokens, TotalTokens = usage.TotalTokens,
+        InputTokensDetails = new() { CachedTokens = usage.PromptTokensDetails?.CachedTokens, CacheWriteTokens = usage.PromptTokensDetails?.CacheWriteTokens },
+        OutputTokensDetails = new() { ReasoningTokens = usage.CompletionTokensDetails?.ReasoningTokens }
+    };
+
+    private static ChatFinishReason Finish(string? reason) => reason switch
+    {
+        "stop" or "content_filter" => ChatFinishReason.Stop,
+        "length" => ChatFinishReason.Length,
+        "tool_calls" => ChatFinishReason.ToolCalls,
+        _ => throw InvalidReply()
+    };
+
+    private sealed class ToolFragments
+    {
+        public StringBuilder Id { get; } = new();
+        public StringBuilder Name { get; } = new();
+        public StringBuilder Arguments { get; } = new();
+    }
+}
