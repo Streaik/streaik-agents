@@ -65,7 +65,18 @@ internal static class AzureAgentAuth
                     if (string.IsNullOrWhiteSpace(token)) return null;
                     token = acquired.GetOrAdd(endpoint.AbsoluteUri, token);
                 }
-                return grant with { Authorization = token, AllowAllRequestHeaders = true };
+                return new McpEndpointAccess
+                {
+                    ToolNames = grant.ToolNames,
+                    AllowResources = grant.AllowResources,
+                    AllowHttp = grant.AllowHttp,
+                    AllowRequestAuthorization = grant.AllowRequestAuthorization,
+                    AllowAllRequestHeaders = true,
+                    AllowedRequestHeaders = grant.AllowedRequestHeaders,
+                    Authorization = token,
+                    Headers = grant.Headers,
+                    AllowUnreviewedResults = grant.AllowUnreviewedResults
+                };
             } };
         });
     }
