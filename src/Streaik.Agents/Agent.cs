@@ -53,10 +53,6 @@ public sealed class Agent
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public IReadOnlyList<JsonElement>? Icons { get; init; }
 
-    [JsonPropertyName("plugins")]
-    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
-    public IReadOnlyList<JsonElement>? Plugins { get; init; }
-
     [JsonPropertyName("evaluations")]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public JsonElement? Evaluations { get; init; }
@@ -80,7 +76,7 @@ public sealed class Agent
     public Dictionary<string, JsonElement>? AdditionalProperties { get; init; }
 
     internal static bool IsRemovedField(string name) => name.Equals("mcpServers", StringComparison.OrdinalIgnoreCase)
-        || name.Equals("skills", StringComparison.OrdinalIgnoreCase);
+        || name.Equals("skills", StringComparison.OrdinalIgnoreCase) || name.Equals("plugins", StringComparison.OrdinalIgnoreCase);
 
     // Preserve the logical agent for existing host credential resolvers, but identify the current provider.
     internal Agent ForModel(AgentModel model)

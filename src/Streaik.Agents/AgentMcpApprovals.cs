@@ -26,7 +26,7 @@ internal sealed class AgentMcpApprovals(bool ui, string? nativeScope, string? re
             throw new AgentRequestException("Unknown, unauthorized, or already used MCP approval.", "mcp_approval_invalid");
     }
 
-    public List<AIContent> Observe(string? model, ResponseResult response)
+    public async Task<List<AIContent>> ObserveAsync(string? model, ResponseResult response, CancellationToken ct)
     {
         var approvals = response.OutputItems.OfType<ResponseMcpApprovalRequestItem>().ToArray();
         if (approvals.Length == 0) return [];
@@ -50,8 +50,8 @@ internal sealed class AgentMcpApprovals(bool ui, string? nativeScope, string? re
                 && tool.Extra?.GetValueOrDefault("require_approval") is { ValueKind: JsonValueKind.String } policy && policy.ValueEquals("never")))
                 throw new AgentRequestException("The provider requested approval for an MCP server with approval disabled.", "mcp_approval_invalid");
             using var arguments = JsonDocument.Parse(args, new JsonDocumentOptions { AllowDuplicateProperties = false });
-            result.Add(execution.Issue(model, new("native", server, name, approval.Id!, args,
-                AgentExecutionApproval.Proof(response, AgentExecutionApproval.ProofsKey, approval.Id!)), arguments.RootElement.Clone()));
+            result.Add(await execution.IssueAsync(model, new("native", server, name, approval.Id!, args,
+                AgentExecutionApproval.Proof(response, AgentExecutionApproval.ProofsKey, approval.Id!)), arguments.RootElement.Clone(), ct));
         }
         return result;
     }

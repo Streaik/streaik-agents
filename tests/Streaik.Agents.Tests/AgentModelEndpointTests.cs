@@ -20,8 +20,9 @@ public sealed class AgentModelEndpointTests
               "responseFormat":{"type":"json"},"mcpClient":{"policy":{"readOnlyHint":true}},
               "tools":[{"type":"web_search"},{"type":"skills","skills":[{"type":"skill_reference","skill_id":"openai/research"}]},
                 {"type":"mcp","server_label":"search","server_url":"https://search.example.test/mcp","authorization":"mcp-secret",
-                 "headers":{"X-Private":"mcp-secret"},"execution":"server"}],
-              "icons":[{"src":"icon.png"}],"plugins":[{"type":"base64","data":"AQ=="}],
+                 "headers":{"X-Private":"mcp-secret"},"execution":"server"},
+                {"type":"plugins","plugins":[{"type":"base64","media_type":"application/zip","data":"AQ=="}]}],
+              "icons":[{"src":"icon.png"}],
               "evaluations":{"localEvaluator":{"nonEmpty":{"minLength":1}}},
               "transcription":{"id":"openai/transcribe"},"speech":{"model":{"id":"openai/speech"},"voice":"voice"},
               "futureAgentField":{"preserved":true}
@@ -63,6 +64,7 @@ public sealed class AgentModelEndpointTests
         Assert.Equal("openai/speech", published.GetProperty("speech").GetProperty("model").GetProperty("id").GetString());
         Assert.Equal("server", published.GetProperty("tools")[2].GetProperty("execution").GetString());
         Assert.Equal("openai/research", published.GetProperty("tools")[1].GetProperty("skills")[0].GetProperty("skill_id").GetString());
+        Assert.Equal("AQ==", published.GetProperty("tools")[3].GetProperty("plugins")[0].GetProperty("data").GetString());
         Assert.DoesNotContain("provider-secret", single.GetRawText());
         Assert.DoesNotContain("mcp-secret", single.GetRawText());
         Assert.Equal("provider-secret", agent.Models![0]!.ProviderHeaders!["x-openai-key"]);

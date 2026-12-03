@@ -37,7 +37,7 @@ internal sealed class ResponsesChatClient(HttpClient gateway, string agentId, Ag
             CheckResult(result);
             AccountFor(result, ref usage);
             continuation.Complete(result, approvals?.Execution, model.Id);
-            review = ReadApprovals(result);
+            review = await ReadApprovalsAsync(result, cancellationToken);
             if (IsOutputLimit(result) || review.Count > 0 || !await ContinueHostedAsync(result, input, round, options, cancellationToken)) break;
         }
         var calls = IsOutputLimit(result) ? [] : GetFunctionCalls(result, options).ToList();
@@ -113,7 +113,7 @@ internal sealed class ResponsesChatClient(HttpClient gateway, string agentId, Ag
             foreach (var receipt in continuation.Receipts)
                 yield return new ChatResponseUpdate { Role = ChatRole.Assistant, Contents = [receipt] };
             continuation.Receipts.Clear();
-            var review = ReadApprovals(result);
+            var review = await ReadApprovalsAsync(result, cancellationToken);
             var pausedLocalCall = false;
             if (!IsOutputLimit(result) && review.Count == 0 && HostedCall(result, round, options) is { } localCall)
             {
@@ -145,13 +145,14 @@ internal sealed class ResponsesChatClient(HttpClient gateway, string agentId, Ag
         }
     }
 
-    private List<AIContent> ReadApprovals(ResponseResult result)
+    private async Task<List<AIContent>> ReadApprovalsAsync(ResponseResult result, CancellationToken ct)
     {
         if (!result.OutputItems.OfType<ResponseMcpApprovalRequestItem>().Any()) return [];
         if (hosted is not null && result.OutputItems.OfType<ResponseFunctionCallItem>().Any(call => hosted.Owns(call.Name)))
             throw new InvalidOperationException("The upstream mixed an approval with a backend tool call.");
-        return approvals?.Observe(model.Id, result) ?? throw new AgentRequestException(
+        if (approvals is null) throw new AgentRequestException(
             "The upstream requested MCP approval on a route that cannot continue it.", "mcp_approval_required");
+        return await approvals.ObserveAsync(model.Id, result, ct);
     }
 
     private async Task<bool> ContinueHostedAsync(ResponseResult result, List<ResponseInputItem> input, int round, ChatOptions? options, CancellationToken ct)
@@ -181,7 +182,7 @@ internal sealed class ResponsesChatClient(HttpClient gateway, string agentId, Ag
             ? await hosted!.InvokeAsync(call.Name, call.CallId, arguments.RootElement, ct)
             : await hosted!.InvokeAsync(call.Name, call.CallId, arguments.RootElement, observe, ct);
         if (outcome is McpCallOutcome.ApprovalRequired { Approval: var approval } && approvals?.Execution is { } execution)
-            return execution.Issue(model.Id, new("local", approval.ServerLabel, approval.ToolName, approval.CallId), approval.Input);
+            return await execution.IssueAsync(model.Id, new("local", approval.ServerLabel, approval.ToolName, approval.CallId), approval.Input, ct);
         if (outcome is not McpCallOutcome.Completed completed)
             throw new AgentRequestException("This MCP call requires approval before execution and was not dispatched.", "mcp_approval_required");
         if (GetText(result) is { Length: > 0 } text)
@@ -287,7 +288,7 @@ internal sealed class ResponsesChatClient(HttpClient gateway, string agentId, Ag
                 if (!seen.Add(id)) throw AgentExecutionApproval.Invalid();
                 if (Streaik.Vercel.Security.HostedToolContinuation.IsResult(decision.Part))
                 {
-                    var (receipt, input, output) = execution.ReadResult(model.Id, decision);
+                    var (receipt, input, output) = await execution.ReadResultAsync(model.Id, decision, ct);
                     if (receipt.Call.Kind == "native")
                     {
                         var item = output.Deserialize<ResponseMcpCallItem>(ResponseJson.Default);
@@ -300,7 +301,7 @@ internal sealed class ResponsesChatClient(HttpClient gateway, string agentId, Ag
                     continue;
                 }
                 if (completed.Contains($"run_{id}")) continue;
-                var (pending, args, approved, descriptor) = execution.ReadDecision(model.Id, decision);
+                var (pending, args, approved, descriptor) = await execution.ReadDecisionAsync(model.Id, decision, ct);
                 var completion = new AgentExecutionApproval.Receipt(pending, approved);
                 if (pending.Kind == "native")
                 {

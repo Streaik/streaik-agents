@@ -159,6 +159,57 @@ public sealed class AgentSkillTests
         Assert.True(wire.IndexOf("Hosted skill result", StringComparison.Ordinal) < wire.IndexOf("Hello there", StringComparison.Ordinal));
     }
 
+    [Fact]
+    public async Task Agent_run_rejects_legacy_top_level_plugins()
+    {
+        await using var host = await TestAgentHost.StartAsync();
+        var agent = new { name = "Old plugin agent", model = new { id = "openai/test" }, plugins = Array.Empty<object>() };
+        using var request = TestAgentHost.Post(Responses, new { agent, input = "hello" });
+        request.Headers.Add("x-openai-key", "answer-key");
+        using var response = await host.Client.SendAsync(request);
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+        Assert.Contains("invalid_agent_tool", await response.Content.ReadAsStringAsync());
+        Assert.Empty(host.Gateway.Calls);
+    }
+
+    [Theory]
+    [InlineData("client")]
+    [InlineData("server")]
+    public async Task Agent_plugin_has_one_execution_owner(string execution)
+    {
+        await using var host = await TestAgentHost.StartAsync();
+        using var memory = new MemoryStream();
+        using (var zip = new System.IO.Compression.ZipArchive(memory, System.IO.Compression.ZipArchiveMode.Create, leaveOpen: true))
+        {
+            using (var manifest = new StreamWriter(zip.CreateEntry("plugin.json").Open()))
+                manifest.Write("""{"$schema":"https://agent-plugins.org/schemas/1.0.0/plugin.schema.json","name":"fixture"}""");
+            using var skill = new StreamWriter(zip.CreateEntry("skills/example/SKILL.md").Open());
+            skill.Write("---\nname: example\ndescription: Fixture skill\n---\nRead me.");
+        }
+        var data = Convert.ToBase64String(memory.ToArray());
+        var agent = new { name = "Plugin agent", model = new { id = "openai/test" }, tools = new[]
+        {
+            new { type = "plugins", execution, plugins = new[] { new { type = "base64", media_type = "application/zip", data } } }
+        } };
+        using var request = TestAgentHost.Post(Responses, new { agent, input = "hello" });
+        request.Headers.Add("x-openai-key", "answer-key");
+        using var response = await host.Client.SendAsync(request);
+        Assert.True(response.IsSuccessStatusCode, await response.Content.ReadAsStringAsync());
+        var tools = Assert.Single(host.Gateway.Calls).Body.GetProperty("tools").EnumerateArray().ToArray();
+        if (execution == "server")
+        {
+            var descriptor = Assert.Single(tools);
+            Assert.Equal("plugins", descriptor.GetProperty("name").GetString());
+            Assert.Equal(data, descriptor.GetProperty("plugins")[0].GetProperty("data").GetString());
+            Assert.False(descriptor.TryGetProperty("execution", out _));
+        }
+        else
+        {
+            Assert.Contains(tools, tool => tool.GetProperty("name").GetString() == "activate_skill");
+            Assert.All(tools, tool => Assert.DoesNotContain(data, tool.GetRawText()));
+        }
+    }
+
     [Theory]
     [InlineData(Chat, true, null)]
     [InlineData(Responses, false, "2")]

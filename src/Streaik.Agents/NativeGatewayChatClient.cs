@@ -195,7 +195,7 @@ internal sealed class NativeGatewayChatClient(NativeGatewayProtocol protocol, Ht
         var outcome = observe is null ? await hosted!.InvokeAsync(call.Name, call.CallId, arguments, ct)
             : await hosted!.InvokeAsync(call.Name, call.CallId, arguments, observe, ct);
         if (outcome is McpCallOutcome.ApprovalRequired { Approval: var approval } && execution is not null)
-            return execution.Issue(target.Model.Id, new("local", approval.ServerLabel, approval.ToolName, approval.CallId), approval.Input);
+            return await execution.IssueAsync(target.Model.Id, new("local", approval.ServerLabel, approval.ToolName, approval.CallId), approval.Input, ct);
         if (outcome is not McpCallOutcome.Completed completed)
             throw new AgentRequestException("This MCP call requires approval before execution and was not dispatched.", "mcp_approval_required");
         List<AIContent> assistant = [];
@@ -279,12 +279,12 @@ internal sealed class NativeGatewayChatClient(NativeGatewayProtocol protocol, Ht
                 var id = decision.Part.ToolCallId;
                 if (HostedToolContinuation.IsResult(decision.Part))
                 {
-                    var (receipt, input, output) = execution.ReadResult(target.Model.Id, decision);
+                    var (receipt, input, output) = await execution.ReadResultAsync(target.Model.Id, decision, ct);
                     AddLocal(receipt.Call, input, receipt.Approved ? output : DeniedMcp);
                     continue;
                 }
                 if (completed.Contains($"run_{id}")) continue;
-                var (call, args, approved, descriptor) = execution.ReadDecision(target.Model.Id, decision);
+                var (call, args, approved, descriptor) = await execution.ReadDecisionAsync(target.Model.Id, decision, ct);
                 RequireLocal(call);
                 var value = DeniedMcp;
                 if (approved)

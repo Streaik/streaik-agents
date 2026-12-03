@@ -1,6 +1,8 @@
+using System.Collections.Concurrent;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.Identity.Web;
 using Streaik.Agents.AspNetCore;
+using Streaik.Tools;
 
 namespace Streaik.Agents.AzureAuth;
 
@@ -26,6 +28,46 @@ internal static class AzureAgentAuth
                 && claim.Value.Split(' ', StringSplitOptions.RemoveEmptyEntries).Contains(requiredScope, StringComparer.Ordinal))));
         services.AddScoped<IAgentGatewayHeaders>(provider =>
             new AzureGatewayHeaders(provider.GetRequiredService<ITokenAcquisition>(), gatewayScopes));
+
+        // Only operator-configured exact endpoints receive delegated tokens. Tools executed at the
+        // gateway never invoke this authorizer, and the upstream gateway token is unrelated.
+        var endpoints = configuration.GetSection("StreaikAgents:McpEndpoints").Get<AzureMcpEndpoint[]>() ?? [];
+        var endpointScopes = new Dictionary<string, string[]>(StringComparer.Ordinal);
+        foreach (var entry in endpoints)
+        {
+            if (!Uri.TryCreate(entry.Url, UriKind.Absolute, out var endpoint) || endpoint.Scheme != "https"
+                || endpoint.UserInfo.Length != 0 || endpoint.Fragment.Length != 0
+                || entry.Scopes is not { Length: > 0 } scopes || scopes.Any(string.IsNullOrWhiteSpace)
+                || !endpointScopes.TryAdd(endpoint.AbsoluteUri, scopes))
+                throw new InvalidOperationException("Configure distinct HTTPS MCP endpoint URLs and scopes in StreaikAgents:McpEndpoints.");
+        }
+        if (endpointScopes.Count == 0) return;
+        services.AddHttpContextAccessor();
+        services.AddScoped(provider =>
+        {
+            var access = PublicMcpAccess.Create(allowLoopback: false, allowRequestCredentials: false);
+            var tokens = provider.GetRequiredService<ITokenAcquisition>();
+            var context = provider.GetRequiredService<IHttpContextAccessor>();
+            var acquired = new ConcurrentDictionary<string, string>(StringComparer.Ordinal);
+            return access with { AuthorizeMcp = async (label, endpoint, caller, ct) =>
+            {
+                if (!endpointScopes.TryGetValue(endpoint.AbsoluteUri, out var scopes)
+                    || context.HttpContext?.User is not { Identity.IsAuthenticated: true } user
+                    || await access.AuthorizeMcp!(label, endpoint, caller, ct) is not { } grant) return null;
+                if (!acquired.TryGetValue(endpoint.AbsoluteUri, out var token))
+                {
+                    try
+                    {
+                        token = await tokens.GetAccessTokenForUserAsync(scopes, authenticationScheme: JwtBearerDefaults.AuthenticationScheme,
+                            user: user, tokenAcquisitionOptions: new TokenAcquisitionOptions { CancellationToken = ct });
+                    }
+                    catch (MicrosoftIdentityWebChallengeUserException) { return null; }
+                    if (string.IsNullOrWhiteSpace(token)) return null;
+                    token = acquired.GetOrAdd(endpoint.AbsoluteUri, token);
+                }
+                return grant with { Authorization = token, AllowAllRequestHeaders = true };
+            } };
+        });
     }
 
     public static void MapAzureAuthAgents(this WebApplication app)
@@ -35,6 +77,8 @@ internal static class AzureAgentAuth
         app.MapGroup("").RequireAuthorization(Access).MapStreaikAgents();
     }
 }
+
+internal sealed record AzureMcpEndpoint(string Url, string[] Scopes);
 
 internal sealed class AzureGatewayHeaders(ITokenAcquisition acquisition, string[] scopes) : IAgentGatewayHeaders
 {

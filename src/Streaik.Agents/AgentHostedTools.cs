@@ -10,7 +10,7 @@ internal sealed record AgentHostedTools(HostedToolDefinition[] Client, HostedToo
     internal static AgentHostedTools Read(Agent agent)
     {
         if (agent.AdditionalProperties?.Keys.Any(Agent.IsRemovedField) == true)
-            throw new AgentRequestException("Configure MCP and skills in 'tools', not as top-level agent properties.", "invalid_agent_tool");
+            throw new AgentRequestException("Configure MCP, skills, and plugins in 'tools', not as top-level agent properties.", "invalid_agent_tool");
         List<HostedToolDefinition> client = [], server = [];
         List<ResponseToolDefinition> native = [];
         foreach (var tool in agent.Tools ?? [])
