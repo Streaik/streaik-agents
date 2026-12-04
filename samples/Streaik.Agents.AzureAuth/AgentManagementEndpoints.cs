@@ -17,7 +17,7 @@ internal static class AgentManagementEndpoints
     {
         var agents = endpoints.MapGroup(CollectionPath).WithTags("Agents");
         CommonResponses(agents.MapGet("", ListAsync)).WithName("ListBlobAgents")
-            .WithDescription("List only the shared agent definitions stored in the configured blob container. Credential fields are omitted.")
+            .WithDescription("List shared agent definitions stored in the configured blob container. Credential fields are omitted. Set namesOnly=true to return just the name of each agent.")
             .Produces<AgentManagementList>();
         CommonResponses(agents.MapPost("", CreateAsync)).WithName("CreateBlobAgent")
             .WithDescription("Create an agent from a full definition. Its name must be unique among blob agents (case-insensitive).")
@@ -59,8 +59,13 @@ internal static class AgentManagementEndpoints
         return Task.CompletedTask;
     }
 
-    private static Task<IResult> ListAsync(BlobAgentSource source, CancellationToken ct) => RunAsync(async () =>
-        Results.Ok(new AgentManagementList((await source.ListDefinitionsAsync(ct)).Select(AgentModelEndpoints.PublishDefinition).ToArray())));
+    private static Task<IResult> ListAsync(BlobAgentSource source, bool? namesOnly, CancellationToken ct) => RunAsync(async () =>
+    {
+        var agents = await source.ListDefinitionsAsync(ct);
+        return namesOnly == true
+            ? Results.Ok(new { @object = "list", data = agents.Select(agent => new { name = agent.Name }).ToArray() })
+            : Results.Ok(new AgentManagementList(agents.Select(AgentModelEndpoints.PublishDefinition).ToArray()));
+    });
 
     private static Task<IResult> RetrieveAsync(string name, HttpContext context, BlobAgentSource source, CancellationToken ct)
         => RunAsync(async () => await source.FindDefinitionAsync(ReadName(context, name), ct) is { } agent

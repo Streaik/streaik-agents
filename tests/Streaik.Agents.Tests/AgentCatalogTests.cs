@@ -96,7 +96,8 @@ public sealed class AgentCatalogTests
             """;
         container.Files["tenant/reference/ignored.json"] = "This must not be downloaded.";
         container.Files["elsewhere/Agent.json"] = "This must not be downloaded.";
-        var catalog = new AgentCatalog([new JsonAgentSource(), new BlobAgentSource(container, @"\tenant\reference\", clock)]);
+        var source = new BlobAgentSource(container, @"\tenant\reference\", clock);
+        var catalog = new AgentCatalog([new JsonAgentSource(), source]);
 
         var resolved = await catalog.ResolveAsync(["OpenAIAgent", "Extra", "GoogleAgent"]);
         Assert.Null(resolved[0].Model);
@@ -113,12 +114,21 @@ public sealed class AgentCatalogTests
         Assert.Equal(1, container.Listings);
         Assert.Equal(2, container.Downloads);
 
+        Assert.Same(resolved[0], await source.FindDefinitionAsync("openaiagent"));
+        Assert.Equal(2, (await source.ListDefinitionsAsync()).Count);
         container.Files.Remove("tenant/reference/Override/aGeNt.JsOn");
         Assert.Same(resolved[0], Assert.Single(await catalog.ResolveAsync(["openaiagent"])));
         Assert.Equal(1, container.Listings);
         clock.Now = clock.Now.AddMinutes(10);
         Assert.Equal(ExpectedOpenAIDefaultModel, Assert.Single(await catalog.ResolveAsync(["openaiagent"])).Models![0]!.Id);
         Assert.Equal(2, container.Listings);
+        Assert.Equal(2, container.Downloads); // Extra had the same ETag.
+
+        container.Files["tenant/reference/Extra/Agent.json"] = """{"name":"Extra","model":{"id":"openai/updated"}}""";
+        clock.Now = clock.Now.AddMinutes(10);
+        Assert.Equal("openai/updated", (await source.FindDefinitionAsync("Extra"))?.Model?.Id);
+        Assert.Equal(3, container.Listings);
+        Assert.Equal(3, container.Downloads);
     }
 
     [Fact]
@@ -172,6 +182,8 @@ public sealed class AgentCatalogTests
         public int Downloads { get; private set; }
         public string? Prefix { get; private set; }
 
+        private static ETag Tag(string content) => new($"\"{content.GetHashCode():x8}\"");
+
         public override Task<Response<bool>> ExistsAsync(CancellationToken cancellationToken)
             => Failure is null ? Task.FromResult(Response.FromValue(ContainerExists, null!)) : Task.FromException<Response<bool>>(Failure);
 
@@ -181,7 +193,7 @@ public sealed class AgentCatalogTests
             Listings++;
             Prefix = prefix;
             var items = Files.Keys.Where(name => prefix is null || name.StartsWith(prefix, StringComparison.Ordinal))
-                .Select(name => BlobsModelFactory.BlobItem(name: name)).ToArray();
+                .Select(name => BlobsModelFactory.BlobItem(name: name, properties: BlobsModelFactory.BlobItemProperties(false, eTag: Tag(Files[name])))).ToArray();
             return AsyncPageable<BlobItem>.FromPages([Page<BlobItem>.FromValues(items, null, null!)]);
         }
 
@@ -189,8 +201,6 @@ public sealed class AgentCatalogTests
 
         private sealed class FixtureBlob(FixtureContainer owner, string name) : BlobClient
         {
-            private static ETag Tag(string content) => new($"\"{content.GetHashCode():x8}\"");
-
             public override Task<Response<BlobDownloadResult>> DownloadContentAsync(CancellationToken cancellationToken)
             {
                 owner.Downloads++;

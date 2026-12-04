@@ -17,6 +17,36 @@ public sealed class AgentManagementTests
     private const string Outside = "team-other/outside/Agent.json";
 
     [Fact]
+    public async Task Compact_management_list_shares_the_snapshot_and_never_returns_definitions()
+    {
+        var storage = new FixtureContainer();
+        storage.Files[Legacy] = """{"name":"Shared","instructions":"Full definition only","model":{"id":"openai/test"}}""";
+        await using var host = await StartAsync(storage);
+        var token = TestAgentHost.Token("alice");
+        var compact = await ReadAsync(host, Collection + "?namesOnly=true", token);
+        Assert.Equal("list", compact["object"]!.GetValue<string>());
+        var item = Assert.Single(compact["data"]!.AsArray())!.AsObject();
+        Assert.Equal("Shared", item["name"]!.GetValue<string>());
+        Assert.Single(item);
+        var full = await ReadAsync(host, Collection, token);
+        Assert.Equal("Full definition only", full["data"]![0]!["instructions"]!.GetValue<string>());
+        await ReadAsync(host, "/v1/models", token);
+        await ReadAsync(host, Collection + "/Shared", token);
+        Assert.Equal(1, storage.Listings);
+        Assert.Equal(1, storage.Downloads);
+
+        using var response = await SendAsync(host, HttpMethod.Post, Collection + "/Shared", token,
+            """{"name":"Shared","instructions":"New","model":{"id":"openai/test"}}""");
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        Assert.Equal(1, storage.Downloads); // The fresh write listing only needed the ETag.
+        var updated = await ReadAsync(host, "/v1/models/Shared", token);
+        Assert.Equal("New", updated["agent"]!["instructions"]!.GetValue<string>());
+        Assert.Equal(2, storage.Downloads);
+        await ReadAsync(host, Collection, token);
+        Assert.Equal(2, storage.Downloads);
+    }
+
+    [Fact]
     public async Task Callers_with_the_delegated_scope_can_manage_the_same_blob_agents()
     {
         var storage = new FixtureContainer();
