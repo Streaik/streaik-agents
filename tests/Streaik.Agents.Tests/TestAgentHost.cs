@@ -47,6 +47,7 @@ internal sealed class TestAgentHost(WebApplication app, HttpClient client, Gatew
             ["StreaikAgents:GatewayEndpoint"] = "https://gateway.example.test/base",
             ["StreaikAgents:ToolApprovalSigningSecret"] = signingSecret,
             ["StreaikAgents:GatewayScopes:0"] = DownstreamScope,
+            ["Mcp:BrowserOrigins:0"] = "https://web.example.test",
             ["AzureAd:Instance"] = "https://login.microsoftonline.com/",
             ["AzureAd:TenantId"] = "00000000-0000-0000-0000-000000000002",
             ["AzureAd:ClientId"] = Audience,
@@ -100,9 +101,9 @@ internal sealed class TestAgentHost(WebApplication app, HttpClient client, Gatew
         }, fixture);
     }
 
-    public static string Token(string user, string scope = "access_as_user", IEnumerable<Claim>? extraClaims = null) =>
+    public static string Token(string user, string scope = "access_as_user", IEnumerable<Claim>? extraClaims = null, string? audience = null) =>
         new JwtSecurityTokenHandler().WriteToken(new JwtSecurityToken(
-        Issuer, Audience, [new Claim("sub", user), new Claim("scp", scope), .. (extraClaims ?? [])], expires: DateTime.UtcNow.AddMinutes(5),
+        Issuer, audience ?? Audience, [new Claim("sub", user), new Claim("scp", scope), .. (extraClaims ?? [])], expires: DateTime.UtcNow.AddMinutes(5),
         signingCredentials: new SigningCredentials(SigningKey, SecurityAlgorithms.HmacSha256)));
 
     public static HttpRequestMessage Post(string path, object body, string? credential = null)

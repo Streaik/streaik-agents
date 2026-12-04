@@ -2,6 +2,8 @@ using System.Collections.Concurrent;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.Identity.Web;
 using Streaik.Agents.AspNetCore;
+using Streaik.Mcp.Hosting;
+using Streaik.Telemetry.Mcp;
 using Streaik.Tools;
 
 namespace Streaik.Agents.AzureAuth;
@@ -9,6 +11,7 @@ namespace Streaik.Agents.AzureAuth;
 internal static class AzureAgentAuth
 {
     private const string Access = "Streaik.Agents.DelegatedAccess";
+    private const string McpCors = "StreaikAgentsMcp";
     private const string ScopeClaim = "http://schemas.microsoft.com/identity/claims/scope";
 
     public static void AddAzureAgentAuth(this IServiceCollection services, IConfiguration configuration)
@@ -26,6 +29,8 @@ internal static class AzureAgentAuth
         services.AddAuthorizationBuilder().AddPolicy(Access, policy => policy.RequireAuthenticatedUser()
             .RequireAssertion(context => context.User.Claims.Any(claim => claim.Type is "scp" or ScopeClaim
                 && claim.Value.Split(' ', StringSplitOptions.RemoveEmptyEntries).Contains(requiredScope, StringComparer.Ordinal))));
+        services.AddStreaikMcpTransport();
+        services.AddStreaikMcpBrowserCors(McpCors, configuration.GetSection("Mcp:BrowserOrigins").Get<string[]>() ?? []);
         services.AddScoped<IAgentGatewayHeaders>(provider =>
             new AzureGatewayHeaders(provider.GetRequiredService<ITokenAcquisition>(), gatewayScopes));
 
@@ -83,9 +88,12 @@ internal static class AzureAgentAuth
 
     public static void MapAzureAuthAgents(this WebApplication app)
     {
+        app.UseCors();
         app.UseAuthentication();
         app.UseAuthorization();
         app.MapGroup("").RequireAuthorization(Access).MapStreaikAgents();
+        app.MapStreaikTelemetryMcp(Access, McpCors);
+        app.MapStreaikMcpDiscovery(Access);
     }
 }
 

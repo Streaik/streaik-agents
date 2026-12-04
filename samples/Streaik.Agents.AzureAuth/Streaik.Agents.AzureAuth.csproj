@@ -12,6 +12,7 @@
     <ProjectReference Include="../../src/Streaik.Agents.Json/Streaik.Agents.Json.csproj" />
     <ProjectReference Include="../../src/Streaik.Agents.Blob/Streaik.Agents.Blob.csproj" />
     <ProjectReference Include="../../../streaik-telemetry/src/Streaik.Telemetry.SqlServer/Streaik.Telemetry.SqlServer.csproj" />
+    <ProjectReference Include="../../../streaik-telemetry/src/Streaik.Telemetry.Mcp/Streaik.Telemetry.Mcp.csproj" />
     <InternalsVisibleTo Include="Streaik.Agents.Tests" />
   </ItemGroup>
 </Project>
