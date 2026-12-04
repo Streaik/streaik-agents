@@ -32,7 +32,7 @@ public sealed class AgentEndpointTests
         var request = JsonNode.Parse("""
             {"id":"mcp-review-chat","agent":{"name":"Inventory","model":{"id":"openai/test"},"tools":[
               {"type":"mcp","execution":"provider","server_label":"inventory","server_url":"https://inventory.example.test/mcp",
-               "namespace":true,"disabled":true,"required":true,"require_approval":"always"}]},
+               "namespace":true,"disabled":true,"required":true,"require_approval":"always","allowed_tools":{"read_only":true,"tool_names":["lookup"]}}]},
              "messages":[{"id":"u","role":"user","parts":[{"type":"text","text":"look up"}]}]}
             """)!;
         host.Gateway.Respond = call => GatewayFixture.Complete(call,
@@ -46,6 +46,8 @@ public sealed class AgentEndpointTests
         Assert.DoesNotContain("inventory result", initialBody.GetRawText());
         var mcp = Assert.Single(initialBody.GetProperty("tools").EnumerateArray(), tool => tool.GetProperty("type").ValueEquals("mcp"));
         Assert.Equal("always", mcp.GetProperty("require_approval").GetString());
+        Assert.True(mcp.GetProperty("allowed_tools").GetProperty("read_only").GetBoolean());
+        Assert.Equal("lookup", Assert.Single(mcp.GetProperty("allowed_tools").GetProperty("tool_names").EnumerateArray()).GetString());
         Assert.False(mcp.TryGetProperty("namespace", out _));
         Assert.False(mcp.TryGetProperty("disabled", out _));
         Assert.False(mcp.TryGetProperty("required", out _));
@@ -79,13 +81,13 @@ public sealed class AgentEndpointTests
         var calls = 0;
         var authorized = true;
         Task<TestAgentHost> Start() => TestAgentHost.StartAsync(azure: true, mcp: new HostedToolAccess(
-            (_, _, _, _) => ValueTask.FromResult(authorized ? new McpEndpointAccess { AllowUnreviewedResults = true, ToolNames = new HashSet<string> { "lookup" } } : null),
+            (_, _, _, _) => ValueTask.FromResult(authorized ? new McpEndpointAccess { AllowUnreviewedResults = true, ToolNames = new HashSet<string> { "lookup", "update" } } : null),
             CreateMcpHandler: _ => new InventoryMcp(() => calls++)), signingSecret: signed ? "local-test-agent-signing-key" : null);
         await using var host = await Start();
         await using var resumeHost = await Start();
         var request = JsonNode.Parse("""
             {"id":"agent-hosted-chat","agent":{"name":"Inventory","model":{"id":"openai/test"},"tools":[
-              {"type":"mcp","server_label":"inventory","server_url":"https://inventory.example.test/mcp","defer_loading":false}]},
+              {"type":"mcp","server_label":"inventory","server_url":"https://inventory.example.test/mcp","defer_loading":false,"allowed_tools":{"read_only":true}}]},
              "messages":[{"id":"u","role":"user","parts":[{"type":"text","text":"look up"}]}]}
             """)!;
         if (policy is not null) request["agent"]!["tools"]![0]!["require_approval"] = policy;
@@ -94,7 +96,8 @@ public sealed class AgentEndpointTests
             if (call.Body.ValueKind != JsonValueKind.Object) return GatewayFixture.Reply("""{"object":"list","data":[]}""");
             if (call.Body.GetProperty("input").EnumerateArray().Any(item => item.TryGetProperty("type", out var type) && type.ValueEquals("function_call_output")))
                 return GatewayFixture.Text(call, "done");
-            var tool = Assert.Single(call.Body.GetProperty("tools").EnumerateArray(), item => item.GetProperty("name").GetString()!.StartsWith("mcp_lookup_", StringComparison.Ordinal));
+            var tool = Assert.Single(call.Body.GetProperty("tools").EnumerateArray(), item => item.GetProperty("name").GetString()!.StartsWith("mcp_", StringComparison.Ordinal));
+            Assert.StartsWith("mcp_lookup_", tool.GetProperty("name").GetString());
             return GatewayFixture.Complete(call, [new { type = "function_call", call_id = "call_inventory", name = tool.GetProperty("name").GetString(), arguments = "{}" }]);
         };
         using var first = await host.Client.SendAsync(TestAgentHost.Post(Chat, request, TestAgentHost.Token("alice")));
@@ -170,7 +173,7 @@ public sealed class AgentEndpointTests
             var result = method switch
             {
                 "initialize" => """{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"inventory","version":"1"}}""",
-                "tools/list" => """{"tools":[{"name":"lookup","inputSchema":{"type":"object"}}]}""",
+                "tools/list" => """{"tools":[{"name":"lookup","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":true}},{"name":"update","inputSchema":{"type":"object"}}]}""",
                 "tools/call" => """{"content":[{"type":"text","text":"inventory result"}]}""",
                 _ => throw new InvalidOperationException("Unexpected MCP method.")
             };

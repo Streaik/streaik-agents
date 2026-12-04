@@ -68,7 +68,7 @@ internal sealed class AgentExecutionApproval(string? scope, ToolApprovalSigner? 
         if (call is not { Server.Length: > 0 and <= 256, Name.Length: > 0 and <= 256, CallId.Length: > 0 and <= 256 }) throw Invalid();
         McpToolDefinition? descriptor = null;
         if (call.Kind == "native" && tools.NativeMcp.Any(tool => tool.Extra?.GetValueOrDefault("server_label") is { ValueKind: JsonValueKind.String } label && label.ValueEquals(call.Server)))
-            descriptor = McpResultReviews.FromNative(tools.NativeMcp.Select(tool => tool.Extra).OfType<Dictionary<string, JsonElement>>(), call.Server, call.Name);
+            descriptor = McpResultReviews.FromNativeProviderApproval(tools.NativeMcp.Select(tool => tool.Extra).OfType<Dictionary<string, JsonElement>>(), call.Server, call.Name);
         else if (call.Kind is "local" or "native")
             descriptor = await HostedToolTurn.FindMcpAsync(call.Kind == "local" ? tools.Client : tools.Server, call.Server, ToolCaller.Direct, ct);
         if (descriptor is null || !descriptor.Allows(ToolCaller.Direct) || descriptor.RequireApproval is McpApprovalPolicy.Never
