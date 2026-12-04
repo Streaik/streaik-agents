@@ -51,6 +51,12 @@ jobs:
           repository: Streaik/streaik-tools
           path: streaik-tools
 
+      - name: Checkout MCP servers
+        uses: actions/checkout@v4
+        with:
+          repository: Streaik/streaik-mcp-servers
+          path: streaik-mcp-servers
+
       - name: Checkout Telemetry
         uses: actions/checkout@v4
         with:
