@@ -14,6 +14,9 @@ internal static class AzureAgentSources
         var containerName = blob["ContainerName"];
         var prefix = blob["Prefix"];
         if (!string.IsNullOrWhiteSpace(connectionString) && !string.IsNullOrWhiteSpace(containerName))
-            services.AddSingleton<IAgentSource>(_ => new BlobAgentSource(new BlobContainerClient(connectionString, containerName), prefix));
+        {
+            services.AddSingleton(_ => new BlobAgentSource(new BlobContainerClient(connectionString, containerName), prefix));
+            services.AddSingleton<IAgentSource>(provider => provider.GetRequiredService<BlobAgentSource>());
+        }
     }
 }

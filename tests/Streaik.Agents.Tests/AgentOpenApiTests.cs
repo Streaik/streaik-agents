@@ -1,5 +1,6 @@
-using System.Net;
 using System.Text.Json.Nodes;
+using Microsoft.Extensions.DependencyInjection;
+using Streaik.Agents.Blob;
 
 namespace Streaik.Agents.Tests;
 
@@ -115,14 +116,51 @@ public sealed class AgentOpenApiTests
     }
 
     [Theory]
-    [InlineData("/openapi/v1.json")]
-    [InlineData("/openapi/capabilities.json")]
-    [InlineData("/scalar")]
-    public async Task Azure_auth_does_not_expose_the_reference(string path)
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Azure_auth_documents_Entra_and_includes_management_only_with_blob_storage(bool withBlob)
     {
-        await using var host = await TestAgentHost.StartAsync(azure: true);
-        using var response = await host.Client.GetAsync(path);
-        Assert.Equal(HttpStatusCode.NotFound, response.StatusCode);
+        await using var host = await TestAgentHost.StartAsync(azure: true, configureServices: services =>
+        {
+            if (withBlob) services.AddSingleton(new BlobAgentSource(new AgentCatalogTests.FixtureContainer()));
+        });
+        var scalar = await host.Client.GetStringAsync("/scalar");
+        Assert.Contains("By API family", scalar);
+        Assert.Contains("By capability", scalar);
+
+        foreach (var documentName in new[] { "v1", "capabilities" })
+        {
+            var document = (await host.Client.GetFromJsonAsync<JsonNode>($"/openapi/{documentName}.json"))!;
+            var security = document["components"]!["securitySchemes"]!;
+            Assert.Null(security["providerBearer"]);
+            Assert.Equal("bearer", security["entraBearer"]!["scheme"]!.GetValue<string>());
+            Assert.Contains("access_as_user", security["entraBearer"]!["description"]!.GetValue<string>());
+            Assert.NotNull(Assert.Single(document["security"]!.AsArray())!["entraBearer"]);
+            var paths = document["paths"]!;
+            Assert.NotNull(paths["/v1/responses"]);
+            Assert.DoesNotContain("provider API key", paths["/v1/responses"]!["post"]!["description"]!.GetValue<string>());
+
+            var collection = paths["/api/agents"];
+            var item = paths["/api/agents/{name}"];
+            var capabilityGroup = document["x-tagGroups"]?.AsArray().Any(group => group!["name"]!.GetValue<string>() == "Agents") == true;
+            Assert.Equal(withBlob && documentName == "capabilities", capabilityGroup);
+            if (!withBlob)
+            {
+                Assert.Null(collection);
+                Assert.Null(item);
+                continue;
+            }
+
+            Assert.Equal(new[] { "get", "post" }, collection!.AsObject().Select(pair => pair.Key).Order(StringComparer.Ordinal));
+            Assert.Equal(new[] { "delete", "get", "post" }, item!.AsObject().Select(pair => pair.Key).Order(StringComparer.Ordinal));
+            Assert.NotNull(collection["post"]!["requestBody"]!["content"]!["application/json"]!["schema"]);
+            Assert.NotNull(collection["post"]!["requestBody"]!["content"]!["application/json"]!["example"]!["model"]);
+            Assert.NotNull(collection["post"]!["responses"]!["201"]!["headers"]!["Location"]);
+            Assert.NotNull(item["post"]!["requestBody"]!["content"]!["application/json"]!["schema"]);
+            Assert.NotNull(item["delete"]!["responses"]!["204"]);
+            var tag = documentName == "v1" ? "Agents" : "Agents /api";
+            Assert.Equal(tag, Assert.Single(Strings(item["post"]!["tags"]!)));
+        }
     }
 
     private static void AssertTagAndRemove(JsonNode operation, string tag)

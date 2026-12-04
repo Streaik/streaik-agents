@@ -4,8 +4,6 @@ using Streaik.Vercel.Models;
 
 namespace Streaik.Agents.AspNetCore;
 
-internal sealed record AgentRequestBodyMetadata(Type Type);
-
 // Agent routing belongs to this API, not the gateway's provider-facing request.
 internal abstract class AgentSelection
 {

@@ -8,7 +8,7 @@ using Microsoft.AspNetCore.Routing;
 
 namespace Streaik.Agents.AspNetCore;
 
-internal static class AgentModelEndpoints
+public static class AgentModelEndpoints
 {
     private const string ModelPath = "/v1/models";
 
@@ -62,7 +62,7 @@ internal static class AgentModelEndpoints
             agent.Description, tags, detail ? PublishDefinition(agent) : null);
     }
 
-    private static Agent PublishDefinition(Agent agent)
+    public static Agent PublishDefinition(Agent agent)
     {
         // Project away known credential headers without modifying the cached source definition.
         var json = JsonSerializer.SerializeToNode(agent, JsonSerializerOptions.Web)!;

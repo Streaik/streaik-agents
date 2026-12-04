@@ -2,6 +2,8 @@ using System.Collections.Concurrent;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.Identity.Web;
 using Streaik.Agents.AspNetCore;
+using Streaik.Agents.Blob;
+using Streaik.Agents.Documentation;
 using Streaik.Mcp.Hosting;
 using Streaik.Telemetry.Mcp;
 using Streaik.Tools;
@@ -29,6 +31,7 @@ internal static class AzureAgentAuth
         services.AddAuthorizationBuilder().AddPolicy(Access, policy => policy.RequireAuthenticatedUser()
             .RequireAssertion(context => context.User.Claims.Any(claim => claim.Type is "scp" or ScopeClaim
                 && claim.Value.Split(' ', StringSplitOptions.RemoveEmptyEntries).Contains(requiredScope, StringComparer.Ordinal))));
+        services.AddAgentOpenApi(requiredScope);
         services.AddStreaikMcpTransport();
         services.AddStreaikMcpBrowserCors(McpCors, configuration.GetSection("Mcp:BrowserOrigins").Get<string[]>() ?? []);
         services.AddScoped<IAgentGatewayHeaders>(provider =>
@@ -91,9 +94,13 @@ internal static class AzureAgentAuth
         app.UseCors();
         app.UseAuthentication();
         app.UseAuthorization();
-        app.MapGroup("").RequireAuthorization(Access).MapStreaikAgents();
+        var agents = app.MapGroup("").RequireAuthorization(Access);
+        agents.MapStreaikAgents();
+        if (app.Services.GetRequiredService<IServiceProviderIsService>().IsService(typeof(BlobAgentSource)))
+            agents.MapBlobAgentManagement();
         app.MapStreaikTelemetryMcp(Access, McpCors);
         app.MapStreaikMcpDiscovery(Access);
+        app.MapAgentReference();
     }
 }
 

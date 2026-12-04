@@ -71,8 +71,12 @@ public sealed class AgentCatalogTests
         using var provider = services.BuildServiceProvider();
         var sources = provider.GetServices<IAgentSource>().ToArray();
         Assert.IsType<JsonAgentSource>(sources[0]);
-        if (enabled) Assert.IsType<BlobAgentSource>(Assert.Single(sources.Skip(1)));
-        else Assert.Single(sources);
+        if (enabled) Assert.Same(provider.GetRequiredService<BlobAgentSource>(), Assert.Single(sources.Skip(1)));
+        else
+        {
+            Assert.Single(sources);
+            Assert.Null(provider.GetService<BlobAgentSource>());
+        }
     }
 
     [Fact]
@@ -105,7 +109,7 @@ public sealed class AgentCatalogTests
         Assert.Equal("Storage definition", resolved[0].Description);
         Assert.Equal("Reply from the blob.", resolved[0].Instructions);
         Assert.Equal("responses", resolved[0].Transport);
-        Assert.Equal("tenant/reference", container.Prefix);
+        Assert.Equal("tenant/reference/", container.Prefix);
         Assert.Equal(1, container.Listings);
         Assert.Equal(2, container.Downloads);
 
@@ -158,16 +162,18 @@ public sealed class AgentCatalogTests
         public override DateTimeOffset GetUtcNow() => Now;
     }
 
-    private sealed class FixtureContainer : BlobContainerClient
+    internal sealed class FixtureContainer : BlobContainerClient
     {
         public Dictionary<string, string> Files { get; } = new(StringComparer.Ordinal);
         public bool ContainerExists { get; init; } = true;
+        public RequestFailedException? Failure { get; init; }
+        public Action? BeforeWrite { get; set; }
         public int Listings { get; private set; }
         public int Downloads { get; private set; }
         public string? Prefix { get; private set; }
 
         public override Task<Response<bool>> ExistsAsync(CancellationToken cancellationToken)
-            => Task.FromResult(Response.FromValue(ContainerExists, null!));
+            => Failure is null ? Task.FromResult(Response.FromValue(ContainerExists, null!)) : Task.FromException<Response<bool>>(Failure);
 
         public override AsyncPageable<BlobItem> GetBlobsAsync(BlobTraits traits, BlobStates states, string? prefix,
             CancellationToken cancellationToken)
@@ -179,16 +185,45 @@ public sealed class AgentCatalogTests
             return AsyncPageable<BlobItem>.FromPages([Page<BlobItem>.FromValues(items, null, null!)]);
         }
 
-        public override BlobClient GetBlobClient(string blobName)
-        {
-            Downloads++;
-            return new FixtureBlob(Files[blobName]);
-        }
-    }
+        public override BlobClient GetBlobClient(string blobName) => new FixtureBlob(this, blobName);
 
-    private sealed class FixtureBlob(string content) : BlobClient
-    {
-        public override Task<Response<BlobDownloadResult>> DownloadContentAsync(CancellationToken cancellationToken)
-            => Task.FromResult(Response.FromValue(BlobsModelFactory.BlobDownloadResult(content: BinaryData.FromString(content)), null!));
+        private sealed class FixtureBlob(FixtureContainer owner, string name) : BlobClient
+        {
+            private static ETag Tag(string content) => new($"\"{content.GetHashCode():x8}\"");
+
+            public override Task<Response<BlobDownloadResult>> DownloadContentAsync(CancellationToken cancellationToken)
+            {
+                owner.Downloads++;
+                var content = owner.Files[name];
+                var details = BlobsModelFactory.BlobDownloadDetails(eTag: Tag(content), lastModified: DateTimeOffset.UnixEpoch);
+                return Task.FromResult(Response.FromValue(BlobsModelFactory.BlobDownloadResult(BinaryData.FromString(content), details), null!));
+            }
+
+            public override Task<Response<BlobContentInfo>> UploadAsync(BinaryData content, BlobUploadOptions options,
+                CancellationToken cancellationToken)
+            {
+                CheckConditions(options.Conditions!);
+                Assert.Equal("application/json", options.HttpHeaders.ContentType);
+                owner.Files[name] = content.ToString();
+                var info = BlobsModelFactory.BlobContentInfo(eTag: Tag(owner.Files[name]), lastModified: DateTimeOffset.UnixEpoch);
+                return Task.FromResult(Response.FromValue(info, null!));
+            }
+
+            public override Task<Response> DeleteAsync(DeleteSnapshotsOption snapshotsOption, BlobRequestConditions conditions,
+                CancellationToken cancellationToken)
+            {
+                CheckConditions(conditions);
+                Assert.True(owner.Files.Remove(name));
+                return Task.FromResult<Response>(null!);
+            }
+
+            private void CheckConditions(BlobRequestConditions conditions)
+            {
+                owner.BeforeWrite?.Invoke();
+                var exists = owner.Files.TryGetValue(name, out var current);
+                if (conditions.IfNoneMatch == ETag.All ? exists : !exists || Tag(current!) != conditions.IfMatch)
+                    throw new RequestFailedException(412, "Fixture condition failed", "ConditionNotMet", null);
+            }
+        }
     }
 }

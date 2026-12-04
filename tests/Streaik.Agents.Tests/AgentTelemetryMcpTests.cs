@@ -4,13 +4,13 @@ using System.Text.Json;
 using Microsoft.Extensions.DependencyInjection;
 using Streaik.Mcp.Hosting;
 using Streaik.Telemetry;
-using Streaik.Telemetry.Mcp;
 
 namespace Streaik.Agents.Tests;
 
 public sealed class AgentTelemetryMcpTests
 {
     private const string Origin = "https://web.example.test";
+    private const string TelemetryPath = "/ai-telemetry";
 
     [Fact]
     public async Task Disabled_telemetry_is_not_mapped_or_exported()
@@ -29,11 +29,13 @@ public sealed class AgentTelemetryMcpTests
         var catalog = await host.Client.GetFromJsonAsync<JsonElement>(McpDiscovery.Route);
         var server = Assert.Single(catalog.GetProperty("servers").EnumerateArray()).GetProperty("server");
         var remote = Assert.Single(server.GetProperty("remotes").EnumerateArray());
-        var url = new Uri(host.Client.BaseAddress!, TelemetryMcp.Path).AbsoluteUri;
+        var url = new Uri(host.Client.BaseAddress!, TelemetryPath).AbsoluteUri;
         Assert.Equal(url, remote.GetProperty("url").GetString());
         Assert.Equal("Bearer {access_token}", Assert.Single(remote.GetProperty("headers").EnumerateArray()).GetProperty("value").GetString());
         Assert.Equal(url, Assert.Single(server.GetProperty("_meta").GetProperty("net.streaik/entra-protected-remotes").EnumerateArray()).GetString());
 
+        using var legacy = await SendAsync(host.Client, "tools/list", path: "/mcp/ai-telemetry");
+        Assert.Equal(HttpStatusCode.NotFound, legacy.StatusCode);
         using var anonymous = await SendAsync(host.Client, "tools/list");
         Assert.Equal(HttpStatusCode.Unauthorized, anonymous.StatusCode);
         Assert.Equal("Bearer", Assert.Single(anonymous.Headers.WwwAuthenticate).Scheme);
@@ -77,7 +79,7 @@ public sealed class AgentTelemetryMcpTests
     }
 
     private static async Task<HttpResponseMessage> SendAsync(HttpClient client, string method, string? token = null,
-        string? tool = null, object? arguments = null)
+        string? tool = null, object? arguments = null, string path = TelemetryPath)
     {
         var parameters = new Dictionary<string, object> { ["_meta"] = new Dictionary<string, object>
         {
@@ -90,7 +92,7 @@ public sealed class AgentTelemetryMcpTests
             parameters["name"] = tool;
             parameters["arguments"] = arguments ?? new { };
         }
-        using var request = TestAgentHost.Post(TelemetryMcp.Path, new { jsonrpc = "2.0", id = 1, method, @params = parameters }, token);
+        using var request = TestAgentHost.Post(path, new { jsonrpc = "2.0", id = 1, method, @params = parameters }, token);
         request.Headers.Add("Origin", Origin);
         request.Headers.Add(McpTransport.VersionHeader, McpTransport.ProtocolVersion);
         request.Headers.Add("Mcp-Method", method);

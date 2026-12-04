@@ -7,9 +7,9 @@ using Streaik.ChatCompletions.Models;
 using Streaik.Messages;
 using Streaik.Responses;
 
-namespace Streaik.Agents.HeaderAuth;
+namespace Streaik.Agents.Documentation;
 
-internal static class AgentOpenApi
+public static class AgentOpenApi
 {
     private const string CapabilityDocumentName = "capabilities";
     private const string ProviderAuth = "Use x-<provider>-key for each provider called, including the decision model. "
@@ -17,17 +17,17 @@ internal static class AgentOpenApi
     private const string Routing = "Select catalog agents with model/models, or provide full inline definitions with agent/agents. "
         + "Multiple participants default to sequential. Input is text only; runs are stateless.";
 
-    internal static void AddAgentOpenApi(this IServiceCollection services)
+    public static void AddAgentOpenApi(this IServiceCollection services, string? entraScope = null)
     {
-        services.AddOpenApi(Configure);
+        services.AddOpenApi(options => Configure(options, entraScope));
         services.AddOpenApi(CapabilityDocumentName, options =>
         {
-            Configure(options);
+            Configure(options, entraScope);
             options.AddDocumentTransformer(GroupCapabilitiesAsync);
         });
     }
 
-    internal static void MapAgentReference(this WebApplication app)
+    public static void MapAgentReference(this WebApplication app)
     {
         app.MapOpenApi();
         app.MapScalarApiReference(options => options
@@ -35,26 +35,31 @@ internal static class AgentOpenApi
             .AddDocument(CapabilityDocumentName, "By capability"));
     }
 
-    private static void Configure(OpenApiOptions options)
+    public static void Configure(OpenApiOptions options, string? entraScope)
     {
+        var authentication = entraScope is null ? ProviderAuth
+            : $"Send a Microsoft Entra bearer access token for this agents API with the '{entraScope}' delegated scope.";
+        var scheme = entraScope is null ? "providerBearer" : "entraBearer";
         options.AddDocumentTransformer((document, _, _) =>
         {
             document.Info.Title = "Streaik Agents";
-            document.Info.Description = Routing + " " + ProviderAuth;
+            document.Info.Description = Routing + " " + authentication;
             document.Components ??= new();
             document.Components.SecuritySchemes ??= new Dictionary<string, IOpenApiSecurityScheme>();
-            document.Components.SecuritySchemes["providerBearer"] = new OpenApiSecurityScheme
+            document.Components.SecuritySchemes[scheme] = new OpenApiSecurityScheme
             {
-                Type = SecuritySchemeType.Http, Scheme = "bearer", Description = ProviderAuth
+                Type = SecuritySchemeType.Http, Scheme = "bearer", BearerFormat = entraScope is null ? null : "JWT",
+                Description = authentication
             };
+            var bearer = new OpenApiSecurityRequirement { [new OpenApiSecuritySchemeReference(scheme, document)] = [] };
             // OpenAPI cannot represent a header name selected dynamically from the request's provider IDs.
-            document.Security = [new() { [new OpenApiSecuritySchemeReference("providerBearer", document)] = [] }, new()];
+            document.Security = entraScope is null ? [bearer, new()] : [bearer];
             return Task.CompletedTask;
         });
         options.AddOperationTransformer(async (operation, context, ct) =>
         {
             if (context.Description.ActionDescriptor.EndpointMetadata.OfType<AgentRequestBodyMetadata>().LastOrDefault() is not { } body) return;
-            var ui = body.Type == typeof(AgentChatRequest);
+            var ui = body.IsUiChat;
             var completions = body.Type == typeof(ChatCompletionOptions);
             var messages = body.Type == typeof(MessagesRequest);
             var standard = completions || messages;
@@ -64,9 +69,10 @@ internal static class AgentOpenApi
                     + "Use workflow_type and workflow_metadata as on Responses; multiple participants default to sequential. "
                     + "If a response includes workflow_continuation, POST it back to the same endpoint with only the requested tool results and the same credentials. "
                     + "The checkpoint is single-use, expires after 10 minutes, and is available only on the original server process. "
-                    + (messages ? "Provide a positive max_tokens. Use Streaik credentials, not x-api-key. " : "Only one choice is supported. ") + ProviderAuth
+                    + (messages ? "Provide a positive max_tokens. " + (entraScope is null ? "Use Streaik credentials, not x-api-key. " : "")
+                        : "Only one choice is supported. ") + authentication
                 : (ui ? "Returns AI SDK UI Message Stream events. Use workflowType and workflowMetadata for workflow options. "
-                    : "Returns a Responses object, or Responses SSE events when stream is true. Use workflow_type and workflow_metadata for workflow options. ") + Routing + " " + ProviderAuth;
+                    : "Returns a Responses object, or Responses SSE events when stream is true. Use workflow_type and workflow_metadata for workflow options. ") + Routing + " " + authentication;
             var examples = new Dictionary<string, IOpenApiExample>
             {
                 ["namedAgent"] = Example("Single catalog agent", completions
@@ -126,8 +132,7 @@ internal static class AgentOpenApi
                 schema.Description = "User text, or an array of text-only Responses message items.";
             }
 
-            var workflowField = type == typeof(AgentChatRequest) ? AgentChatRequest.WorkflowTypeField
-                : type == typeof(AgentResponsesRequest) ? AgentResponsesRequest.WorkflowTypeField : null;
+            var workflowField = AgentRequestBodyMetadata.GetWorkflowTypeField(type);
             if (workflowField is not null && schema.Properties?.TryGetValue(workflowField, out var property) == true && property is OpenApiSchema workflow)
             {
                 workflow.Enum = ["sequential", "concurrent", "handoff", "groupchat", "magentic", "decisions"];
@@ -137,7 +142,7 @@ internal static class AgentOpenApi
         });
     }
 
-    private static Task GroupCapabilitiesAsync(OpenApiDocument document, OpenApiDocumentTransformerContext _, CancellationToken ct)
+    public static Task GroupCapabilitiesAsync(OpenApiDocument document, OpenApiDocumentTransformerContext _, CancellationToken ct)
     {
         const string other = "Other";
         var pathsByCapability = document.Paths.Where(path => path.Value.Operations is { Count: > 0 }).ToLookup(path => path.Key switch
@@ -145,12 +150,13 @@ internal static class AgentOpenApi
             "/v1/responses" or "/api/chat" or "/v1/chat/completions" or "/v1/messages" => "Chat",
             "/v1/models" => "LLM",
             _ when path.Key.StartsWith("/v1/models/", StringComparison.Ordinal) => "LLM",
+            "/api/agents" or "/api/agents/{name}" => "Agents",
             _ => other
         });
 
         var groups = new JsonArray();
         document.Tags = new HashSet<OpenApiTag>();
-        foreach (var capability in new[] { "Chat", "LLM", other })
+        foreach (var capability in new[] { "Chat", "LLM", "Agents", other })
         {
             var sectionNames = new JsonArray();
             var sections = pathsByCapability[capability].GroupBy(path => RoutePrefix(path.Key))
@@ -180,12 +186,12 @@ internal static class AgentOpenApi
         return Task.CompletedTask;
     }
 
-    private static string RoutePrefix(string path)
+    public static string RoutePrefix(string path)
     {
         var separator = path.IndexOf('/', 1);
         return separator < 0 ? path : path[..separator];
     }
 
-    private static OpenApiSchema Text() => new() { Type = JsonSchemaType.String };
-    private static OpenApiExample Example(string summary, string json) => new() { Summary = summary, Value = JsonNode.Parse(json) };
+    public static OpenApiSchema Text() => new() { Type = JsonSchemaType.String };
+    public static OpenApiExample Example(string summary, string json) => new() { Summary = summary, Value = JsonNode.Parse(json) };
 }

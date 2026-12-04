@@ -5,6 +5,7 @@
     <Nullable>enable</Nullable>
   </PropertyGroup>
   <ItemGroup>
+    <Compile Include="../Shared/AgentOpenApi.cs" Link="AgentOpenApi.cs" />
     <PackageReference Include="Microsoft.AspNetCore.OpenApi" Version="11.0.0" />
     <PackageReference Include="Scalar.AspNetCore" Version="3.4.2" />
     <ProjectReference Include="../../src/Streaik.Agents.AspNetCore/Streaik.Agents.AspNetCore.csproj" />
