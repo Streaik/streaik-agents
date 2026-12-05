@@ -12,6 +12,55 @@ public sealed class AgentProtocolEndpointTests
     private const string CallId = "call_weather";
 
     [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Responses_caller_functions_round_trip(bool stream)
+    {
+        await using var host = await TestAgentHost.StartAsync();
+        host.Gateway.Respond = call => call.Body.GetProperty("input").EnumerateArray()
+            .Any(item => item.GetProperty("type").GetString() == "function_call_output")
+                ? GatewayFixture.Text(call, "It is sunny.")
+                : GatewayFixture.Complete(call, [new { type = "function_call", id = "fc_fixture", call_id = CallId, name = "weather", arguments = WeatherArgs }]);
+        const string tools = """[{"type":"function","name":"weather","parameters":{"type":"object"},"strict":false}]""";
+        const string user = """{"role":"user","content":"Weather in Amsterdam?"}""";
+        var call = JsonSerializer.Serialize(new { type = "function_call", call_id = CallId, name = "weather", arguments = WeatherArgs });
+        var result = JsonSerializer.Serialize(new { type = "function_call_output", call_id = CallId, output = "Sunny" });
+
+        async Task<HttpResponseMessage> Send(params string[] items)
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Post, "/v1/responses")
+            {
+                Content = new StringContent($$"""{"model":"GreetingAgent","stream":{{(stream ? "true" : "false")}},"store":false,"tools":{{tools}},"input":[{{string.Join(',', items)}}]}""",
+                    Encoding.UTF8, "application/json")
+            };
+            request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", "fixture-key");
+            return await host.Client.SendAsync(request);
+        }
+
+        using var first = await Send(user);
+        var wire = await first.Content.ReadAsStringAsync();
+        Assert.True(first.IsSuccessStatusCode, wire);
+        var completed = stream ? Assert.Single(Frames(wire), evt => evt.GetProperty("type").GetString() == "response.completed").GetProperty("response") : Parse(wire);
+        var emitted = Assert.Single(completed.GetProperty("output").EnumerateArray());
+        Assert.Equal(CallId, emitted.GetProperty("call_id").GetString());
+        Assert.Equal(WeatherArgs, emitted.GetProperty("arguments").GetString());
+        Assert.Single(host.Gateway.Calls);
+
+        using var bad = await Send(user, call);
+        Assert.Equal(HttpStatusCode.BadRequest, bad.StatusCode);
+        using var duplicate = await Send(user, call, result, result);
+        Assert.Equal(HttpStatusCode.BadRequest, duplicate.StatusCode);
+
+        using var second = await Send(user, call, result);
+        var answer = await second.Content.ReadAsStringAsync();
+        Assert.True(second.IsSuccessStatusCode, answer);
+        Assert.Contains("It is sunny.", answer);
+        var submitted = host.Gateway.Calls.Last().Body.GetProperty("input").EnumerateArray().ToArray();
+        Assert.Contains(submitted, item => item.GetProperty("type").GetString() == "function_call_output"
+            && item.GetProperty("call_id").GetString() == CallId && item.GetProperty("output").GetString() == "Sunny");
+    }
+
+    [Theory]
     [InlineData(true, false, "sequential")]
     [InlineData(false, true, "sequential")]
     [InlineData(true, true, "concurrent")]

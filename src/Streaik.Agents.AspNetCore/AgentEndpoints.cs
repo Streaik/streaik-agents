@@ -176,7 +176,12 @@ public static class AgentEndpoints
                 if (protocolOutput is not null) await protocolOutput.WriteResultAsync(result);
                 else
                 {
-                    var items = result.Messages.SelectMany(message => message.Contents.OfType<NativeResponseContent>()).Select(content => content.Item);
+                    var items = result.Messages.SelectMany(message => message.Contents).SelectMany(content => content switch
+                    {
+                        NativeResponseContent native => new[] { native.Item },
+                        FunctionCallContent call => new ResponseInputItem[] { AgentOutput.FunctionItem(call) },
+                        _ => Array.Empty<ResponseInputItem>()
+                    });
                     await context.Response.WriteAsJsonAsync(output!.Snapshot("completed", result.Text, nativeItems: items), ResponseJson.Default, ct);
                 }
                 return;

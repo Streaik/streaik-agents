@@ -22,6 +22,7 @@ internal sealed class AgentOutput(HttpResponse response, string name, bool ui, C
     private long? _firstDelta;
     private long _lastDelta;
     private readonly HashSet<string> _browserCalls = new(StringComparer.Ordinal);
+    private readonly HashSet<string> _functionCalls = new(StringComparer.Ordinal);
     private readonly List<ResponseInputItem> _nativeItems = [];
     private bool _review;
     private int _sequence;
@@ -83,10 +84,11 @@ internal sealed class AgentOutput(HttpResponse response, string name, bool ui, C
                 await EventAsync(new ToolApprovalRequestUIPart { ToolCallId = call.ToolCallId, ApprovalId = id,
                     Signature = signer?.CreateSignature(id, call) });
             }
-            if (!ui && part is NativeResponseContent native)
+            if (!ui && (part is NativeResponseContent native ? native.Item
+                : part is FunctionCallContent functionCall && _functionCalls.Add(functionCall.CallId) ? FunctionItem(functionCall) : null) is { } responseItem)
             {
-                _nativeItems.Add(native.Item);
-                var item = JsonSerializer.SerializeToElement(native.Item, ResponseJson.Default).Deserialize<ResponseStreamItem>(ResponseJson.Default)!;
+                _nativeItems.Add(responseItem);
+                var item = JsonSerializer.SerializeToElement(responseItem, ResponseJson.Default).Deserialize<ResponseStreamItem>(ResponseJson.Default)!;
                 await EventAsync(new ResponseOutputItemDone { Item = item, OutputIndex = _nativeItems.Count - 1 + (_text.Length > 0 ? 1 : 0),
                     SequenceNumber = _sequence++ });
             }
@@ -107,6 +109,12 @@ internal sealed class AgentOutput(HttpResponse response, string name, bool ui, C
             else await EventAsync(new ResponseOutputTextDelta { ItemId = _messageId, SequenceNumber = _sequence++, Delta = text.Text });
         }
     }
+
+    internal static ResponseFunctionCallItem FunctionItem(FunctionCallContent call) => new()
+    {
+        Id = $"fc_{Guid.NewGuid():N}", CallId = call.CallId, Name = call.Name, Status = "completed",
+        Arguments = JsonSerializer.Serialize(call.Arguments ?? new Dictionary<string, object?>(), ResponseJson.Default)
+    };
 
     public async Task CompleteAsync()
     {

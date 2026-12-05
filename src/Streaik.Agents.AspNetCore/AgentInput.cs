@@ -32,10 +32,6 @@ internal sealed record AgentInput(IReadOnlyList<Agent> Agents, AgentWorkflow Wor
         if (body.TryGetProperty("background", out var background) && background.ValueKind is not (JsonValueKind.False or JsonValueKind.Null)
             || body.TryGetProperty("store", out var store) && store.ValueKind is not (JsonValueKind.False or JsonValueKind.Null))
             throw new AgentRequestException("Only foreground, stateless runs are supported.");
-        if (!ui && body.TryGetProperty("tools", out var tools) && tools.ValueKind != JsonValueKind.Null
-            && !(tools.ValueKind == JsonValueKind.Array && tools.GetArrayLength() == 0))
-            throw new AgentRequestException("Tools are not supported in v1.");
-
         var chat = ui ? body.Deserialize<AgentChatRequest>(WebJson) : null;
         var responses = ui ? null : body.Deserialize<AgentResponsesRequest>(WebJson);
         AgentSelection selection = chat is not null ? chat : responses!;
@@ -70,8 +66,18 @@ internal sealed record AgentInput(IReadOnlyList<Agent> Agents, AgentWorkflow Wor
         }
 
         var request = responses!;
+        var options = new ChatOptions
+        {
+            MaxOutputTokens = request.MaxOutputTokens, Temperature = (float?)request.Temperature, TopP = (float?)request.TopP
+        };
+        if (request.Tools is { Length: > 0 } declarations)
+        {
+            if (agents.Count != 1 || declarations.Length > 128)
+                throw new AgentRequestException("Responses function tools support up to 128 declarations in single-agent runs.");
+            AgentProtocolInput.SetTools(options, declarations.Select(DeclareFunction).ToList(), ChatToolMode.Auto);
+        }
         // Run instructions supplement, rather than replace, the selected agent's instructions.
-        var history = MapResponseInput(request.Input);
+        var history = MapResponseInput(request.Input, options.Tools?.Select(tool => tool.Name).ToHashSet(StringComparer.Ordinal));
         var replies = history.SelectMany(message => message.Contents.OfType<NativeResponseContent>())
             .Select(content => content.Item).OfType<ResponseMcpApprovalResponseItem>().ToArray();
         if (!string.IsNullOrWhiteSpace(request.Instructions))
@@ -86,12 +92,17 @@ internal sealed record AgentInput(IReadOnlyList<Agent> Agents, AgentWorkflow Wor
                 throw NativeGatewayProtocol.Unsupported("Native MCP approval history requires the Responses transport.");
             mcp.ValidateNative(replies);
         }
-        return new AgentInput(agents, workflow, validated, request.Stream == true, new ChatOptions
-        {
-            MaxOutputTokens = request.MaxOutputTokens,
-            Temperature = (float?)request.Temperature,
-            TopP = (float?)request.TopP
-        }, Mcp: mcp);
+        return new AgentInput(agents, workflow, validated, request.Stream == true, options, Mcp: mcp);
+    }
+
+    private static AITool DeclareFunction(ResponseToolDefinition? tool)
+    {
+        if (tool is not { Type: "function", Extra: { } fields }
+            || fields.Keys.Any(key => key is not ("name" or "description" or "parameters" or "strict"))
+            || fields.TryGetValue("strict", out var strict) && strict.ValueKind is not (JsonValueKind.False or JsonValueKind.Null))
+            throw new AgentRequestException("Only non-strict function tools are supported.");
+        string? Text(string key) => fields.GetValueOrDefault(key) is { ValueKind: JsonValueKind.String } value ? value.GetString() : null;
+        return AgentProtocolInput.Declaration(Text("name"), Text("description"), fields.GetValueOrDefault("parameters"));
     }
 
     private static string Hash<T>(T value) => Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(value, WebJson)));
@@ -161,14 +172,27 @@ internal sealed record AgentInput(IReadOnlyList<Agent> Agents, AgentWorkflow Wor
         return new ChatMessage(role, content);
     }
 
-    private static List<ChatMessage> MapResponseInput(ResponseInput? input)
+    private static List<ChatMessage> MapResponseInput(ResponseInput? input, HashSet<string>? tools)
     {
         if (input?.Text is { } text) return [new ChatMessage(ChatRole.User, text)];
         if (input?.Items is not { } items) throw new AgentRequestException("'input' is required.");
 
         var messages = new List<ChatMessage>();
+        var history = new AgentProtocolInput.ToolHistory(resume: false);
         foreach (var item in items)
         {
+            if (item is ResponseFunctionCallItem { Namespace: null, Caller: null, Async: not true } call && tools?.Contains(call.Name) == true)
+            {
+                var args = JsonSerializer.Deserialize<JsonElement>(call.Arguments);
+                messages.Add(new ChatMessage(ChatRole.Assistant, [history.Call(call.CallId, call.Name, args)]));
+                continue;
+            }
+            if (item is ResponseFunctionCallOutputItem { Output: { } result } output)
+            {
+                messages.Add(new ChatMessage(ChatRole.Tool, [history.Result(output.CallId, result)]));
+                continue;
+            }
+            history.RequireResults();
             if (item is ResponseMcpApprovalResponseItem decision)
             {
                 messages.Add(new ChatMessage(ChatRole.User, [new NativeResponseContent(decision)]));
@@ -191,6 +215,7 @@ internal sealed record AgentInput(IReadOnlyList<Agent> Agents, AgentWorkflow Wor
             }).ToList();
             messages.Add(new ChatMessage(role, parts));
         }
+        history.RequireResults();
         return messages;
     }
 }

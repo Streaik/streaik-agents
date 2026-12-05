@@ -37,6 +37,7 @@ internal sealed class AgentResponsesRequest : AgentSelection
     [JsonPropertyName(WorkflowMetadataField)]
     public WorkflowMetadata? WorkflowMetadata { get; init; }
     public required ResponseInput Input { get; init; }
+    public ResponseToolDefinition[]? Tools { get; init; }
     public bool? Stream { get; init; }
     public string? Instructions { get; init; }
     public double? Temperature { get; init; }

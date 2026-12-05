@@ -217,7 +217,7 @@ internal static class AgentProtocolInput
         return new() { MaxOutputTokens = tokens, Temperature = (float?)temperature, TopP = (float?)topP, AllowMultipleToolCalls = parallel };
     }
 
-    private static AITool Declaration(string? name, string? description, JsonElement schema)
+    internal static AITool Declaration(string? name, string? description, JsonElement schema)
     {
         if (!IsFunctionName(name) || schema.ValueKind != JsonValueKind.Object)
             throw new AgentRequestException("Tools must have a valid function name and a JSON Schema object.");
@@ -228,7 +228,7 @@ internal static class AgentProtocolInput
         && name.All(c => char.IsAsciiLetterOrDigit(c) || c is '_' or '-')
         && !name.StartsWith("streaik_", StringComparison.Ordinal); // Reserved by the gateway for its hosted tools.
 
-    private static void SetTools(ChatOptions options, List<AITool> tools, ChatToolMode mode)
+    internal static void SetTools(ChatOptions options, List<AITool> tools, ChatToolMode mode)
     {
         if (tools.Select(tool => tool.Name).Distinct(StringComparer.Ordinal).Count() != tools.Count)
             throw new AgentRequestException("Function tool names must be unique.");
@@ -245,7 +245,7 @@ internal static class AgentProtocolInput
         public override JsonElement JsonSchema => schema;
     }
 
-    private sealed class ToolHistory(bool resume)
+    internal sealed class ToolHistory(bool resume)
     {
         private readonly HashSet<string> _calls = new(StringComparer.Ordinal);
         private readonly HashSet<string> _pending = new(StringComparer.Ordinal);
