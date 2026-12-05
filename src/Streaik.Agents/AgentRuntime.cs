@@ -9,14 +9,21 @@ public sealed partial class AgentRuntime(HttpClient gateway, HostedToolAccess? h
 {
     public static string GetProvider(Agent agent) => GetProvider(HasId(agent.Model) ? agent.Model : ConfiguredModels(agent).FirstOrDefault());
 
-    internal static string GetProvider(AgentModel? model)
+    /// <summary>Lists the providers of the agent's configured models, without resolving a runtime target.</summary>
+    public static string[] GetModelProviders(Agent agent) => ConfiguredModels(agent).Append(agent.Model)
+        .Select(model => ModelProvider(model?.Id)).OfType<string>().Distinct(StringComparer.Ordinal)
+        .Order(StringComparer.Ordinal).ToArray();
+
+    internal static string GetProvider(AgentModel? model) => ModelProvider(model?.Id)
+        ?? throw new AgentRequestException("The agent's 'model.id' must be a gateway model ID in 'provider/model' form.");
+
+    private static string? ModelProvider(string? id)
     {
-        var id = model?.Id;
         var separator = id?.IndexOf('/') ?? -1;
         if (id is null || separator < 1 || separator == id.Length - 1 || id[separator + 1] == '/'
             || id.Any(c => char.IsWhiteSpace(c) || char.IsControl(c))
             || id[..separator].Any(c => !char.IsAsciiLetterOrDigit(c) && c is not ('-' or '_' or '.')))
-            throw new AgentRequestException("The agent's 'model.id' must be a gateway model ID in 'provider/model' form.");
+            return null;
 
         return id[..separator].ToLowerInvariant();
     }

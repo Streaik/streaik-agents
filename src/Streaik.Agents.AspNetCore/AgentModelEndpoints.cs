@@ -4,6 +4,7 @@ using System.Text.Json.Serialization;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Http.Features;
+using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.Routing;
 
 namespace Streaik.Agents.AspNetCore;
@@ -11,23 +12,36 @@ namespace Streaik.Agents.AspNetCore;
 public static class AgentModelEndpoints
 {
     private const string ModelPath = "/v1/models";
+    private const string ProviderFilterHeader = "X-Provider-Filter";
 
     public static void Map(IEndpointRouteBuilder endpoints)
     {
         endpoints.MapGet(ModelPath, ListAsync)
-            .WithName("ListAgentModels").WithTags("OpenAI").WithDescription("List agent models without their definitions.")
+            .WithName("ListAgentModels").WithTags("OpenAI")
+            .WithDescription("List agent models without their definitions. X-Provider-Filter optionally limits results to agents with at least one matching model provider (comma-separated provider IDs; empty matches none).")
             .Produces<AgentModelList>().Produces(503);
         endpoints.MapGet(ModelPath + "/{**modelId}", RetrieveAsync)
             .WithName("RetrieveAgentModel").WithTags("OpenAI").WithDescription("Retrieve one agent model and its definition.")
             .Produces<AgentModelEntry>().Produces(404).Produces(503);
     }
 
-    private static async Task<IResult> ListAsync(AgentCatalog catalog, CancellationToken ct)
+    private static async Task<IResult> ListAsync(HttpContext context, AgentCatalog catalog, CancellationToken ct,
+        [FromHeader(Name = ProviderFilterHeader)] string? providerFilter)
     {
+        context.Response.Headers.Append("Vary", ProviderFilterHeader);
+        var filter = providerFilter?.Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries)
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
         try
         {
             var agents = await catalog.ListAsync(ct);
-            return Results.Json(new AgentModelList(agents.Select(agent => Project(agent, detail: false)).ToArray()));
+            var entries = new List<AgentModelEntry>();
+            foreach (var agent in agents)
+            {
+                var providers = AgentRuntime.GetModelProviders(agent);
+                if (filter is null || providers.Any(filter.Contains))
+                    entries.Add(Project(agent, detail: false, providers: providers));
+            }
+            return Results.Json(new AgentModelList(entries));
         }
         catch (AgentCatalogUnavailableException) { return CatalogUnavailable(); }
     }
@@ -53,13 +67,13 @@ public static class AgentModelEndpoints
         error = new { code = "agent_catalog_unavailable", message = "The agent catalog is unavailable." }
     }, statusCode: 503);
 
-    private static AgentModelEntry Project(Agent agent, bool detail)
+    private static AgentModelEntry Project(Agent agent, bool detail, string[]? providers = null)
     {
         var tags = agent.Tags;
         if (!detail && !string.IsNullOrWhiteSpace(agent.Transcription?.Id))
             tags = (tags ?? []).Append("real-time").Distinct(StringComparer.Ordinal).ToArray();
         return new AgentModelEntry(agent.Name!, agent.Created, agent.OwnedBy?.Trim() ?? "", detail ? null : agent.Name,
-            agent.Description, tags, detail ? PublishDefinition(agent) : null);
+            agent.Description, tags, detail ? PublishDefinition(agent) : null, providers);
     }
 
     public static Agent PublishDefinition(Agent agent)
@@ -120,7 +134,8 @@ internal sealed record AgentModelEntry(
     [property: JsonPropertyName("name"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Name,
     [property: JsonPropertyName("description"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Description,
     [property: JsonPropertyName("tags"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string[]? Tags,
-    [property: JsonPropertyName("agent"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] Agent? Agent)
+    [property: JsonPropertyName("agent"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] Agent? Agent,
+    [property: JsonPropertyName("providers"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string[]? Providers)
 {
     [JsonPropertyName("object")]
     public string Object => "model";

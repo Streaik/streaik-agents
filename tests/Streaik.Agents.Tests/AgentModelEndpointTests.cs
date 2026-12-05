@@ -42,14 +42,16 @@ public sealed class AgentModelEndpointTests
         Assert.Equal(ids.Order(StringComparer.OrdinalIgnoreCase), ids);
         Assert.All(entries, entry => Assert.False(entry.TryGetProperty("agent", out _)));
         var summary = entries.Single(entry => entry.GetProperty("id").GetString() == agent.Name);
-        Assert.Equal(new[] { "created", "description", "id", "name", "object", "owned_by", "tags" },
+        Assert.Equal(new[] { "created", "description", "id", "name", "object", "owned_by", "providers", "tags" },
             summary.EnumerateObject().Select(p => p.Name).Order(StringComparer.Ordinal));
         Assert.Equal("model", summary.GetProperty("object").GetString());
         Assert.Equal("Research", summary.GetProperty("owned_by").GetString());
+        Assert.Equal(new[] { "fireworks", "openai" }, summary.GetProperty("providers").EnumerateArray().Select(provider => provider.GetString()));
         Assert.Equal(new[] { "research", "real-time" }, summary.GetProperty("tags").EnumerateArray().Select(tag => tag.GetString()));
 
         var single = await host.Client.GetFromJsonAsync<JsonElement>("/v1/models/TEAM%2Fresearch%252F?query=ignored");
         Assert.Equal(agent.Name, single.GetProperty("id").GetString());
+        Assert.False(single.TryGetProperty("providers", out _));
         Assert.Equal("research", Assert.Single(single.GetProperty("tags").EnumerateArray()).GetString());
         var published = single.GetProperty("agent");
         using var source = JsonDocument.Parse(definition);
@@ -81,12 +83,54 @@ public sealed class AgentModelEndpointTests
     }
 
     [Fact]
+    public async Task Discovery_matches_any_configured_model_provider_when_filter_is_present()
+    {
+        const string header = "X-Provider-Filter";
+        await using var host = await TestAgentHost.StartAsync(extraSource: new FixedSource(
+            new Agent { Name = "Filter-legacy", Model = new() { Id = "openai/legacy" } },
+            new Agent { Name = "Filter-mixed", OwnedBy = "openai", Model = new() { Id = "mistral/legacy" },
+                Models = [new() { Id = "Anthropic/model" }, new() { Id = "google/model" }, new() { Id = "anthropic/other" }],
+                Transcription = new() { Id = "openai/transcribe" } },
+            new Agent { Name = "Filter-no-model", OwnedBy = "google", Model = new() { Id = "invalid" } }));
+
+        Assert.Equal(new[] { "Filter-legacy", "Filter-mixed", "Filter-no-model" }, await ListAsync(null));
+        Assert.Equal(new[] { "Filter-legacy", "Filter-mixed" }, await ListAsync([" OPENAI, unknown, ,google ", "openai"]));
+        Assert.Equal(new[] { "Filter-legacy" }, await ListAsync(["openai"]));
+        Assert.Equal(new[] { "Filter-mixed" }, await ListAsync(["AnThRoPiC"]));
+        Assert.Equal(new[] { "Filter-mixed" }, await ListAsync(["mistral"]));
+        Assert.Empty(await ListAsync(["unknown"]));
+        Assert.Empty(await ListAsync([""]));
+        Assert.Empty(await ListAsync([" , "]));
+
+        using var detail = new HttpRequestMessage(HttpMethod.Get, "/v1/models/Filter-mixed");
+        Assert.True(detail.Headers.TryAddWithoutValidation(header, "openai"));
+        using var response = await host.Client.SendAsync(detail);
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        Assert.Empty(host.Gateway.Calls);
+
+        async Task<string?[]> ListAsync(string[]? filter)
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Get, "/v1/models");
+            if (filter is not null) Assert.True(request.Headers.TryAddWithoutValidation(header, filter));
+            using var listed = await host.Client.SendAsync(request);
+            Assert.Equal(HttpStatusCode.OK, listed.StatusCode);
+            Assert.Contains(header, listed.Headers.Vary);
+            var data = (await listed.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("data");
+            return data.EnumerateArray().Select(entry => entry.GetProperty("id").GetString())
+                .Where(id => id?.StartsWith("Filter-", StringComparison.Ordinal) == true).ToArray();
+        }
+    }
+
+    [Fact]
     public async Task OpenApi_exposes_only_the_endpoint_specific_workflow_metadata_and_documents_discovery()
     {
         await using var host = await TestAgentHost.StartAsync();
         var doc = await host.Client.GetFromJsonAsync<JsonElement>("/openapi/v1.json");
         var paths = doc.GetProperty("paths");
-        Assert.True(paths.GetProperty("/v1/models").TryGetProperty("get", out _));
+        var filter = Assert.Single(paths.GetProperty("/v1/models").GetProperty("get").GetProperty("parameters").EnumerateArray(),
+            parameter => parameter.GetProperty("name").GetString() == "X-Provider-Filter");
+        Assert.Equal("header", filter.GetProperty("in").GetString());
+        Assert.False(filter.TryGetProperty("required", out var required) && required.GetBoolean());
         Assert.True(paths.GetProperty("/v1/models/{modelId}").TryGetProperty("get", out _));
         Check("/api/chat", "workflowMetadata", "workflow_metadata");
         Check("/v1/responses", "workflow_metadata", "workflowMetadata");
