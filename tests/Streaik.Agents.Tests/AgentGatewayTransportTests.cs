@@ -1,6 +1,7 @@
 using System.Net;
 using System.Text.Json;
 using Microsoft.Extensions.AI;
+using Streaik.Tools;
 
 namespace Streaik.Agents.Tests;
 
@@ -10,6 +11,102 @@ public sealed class AgentGatewayTransportTests
     private const string Completions = "v1/chat/completions";
     private const string Responses = "/v1/responses";
     private const string Key = "fixture-provider-secret";
+
+    [Theory]
+    [InlineData("v1/responses", false)]
+    [InlineData("v1/responses", true)]
+    [InlineData(Messages, false)]
+    [InlineData(Messages, true)]
+    [InlineData(Completions, false)]
+    [InlineData(Completions, true)]
+    public async Task Delegated_tools_cross_the_gateway_boundary_alongside_caller_functions(string transport, bool stream)
+    {
+        await using var host = await TestAgentHost.StartAsync();
+        var responses = transport == "v1/responses";
+        host.Gateway.Respond = call => call.Body.TryGetProperty("tools", out var tools) && tools.ValueKind == JsonValueKind.Array && tools.GetArrayLength() > 0
+            ? responses ? GatewayFixture.Complete(call, [new { type = "function_call", call_id = "call_native", name = "weather", arguments = "{}" }])
+                : GatewayFixture.Native(call, tool: "weather", arguments: "{}")
+            : responses ? GatewayFixture.Text(call, "No tools") : GatewayFixture.Native(call, "No tools");
+        var request = Parse($$$$"""
+            {"agent":{"name":"Delegated","transport":"{{{{transport}}}}","model":{"id":"openai/test"},
+              "tools":[{"type":"mcp","execution":"server","server_label":"inventory","server_url":"https://inventory.example.test/mcp","require_approval":"never"}]},
+             "stream":{{{{(stream ? "true" : "false")}}}}, "messages":[{"role":"user","content":"Forecast?"}],
+             "tools":[{"type":"function","function":{"name":"weather","parameters":{"type":"object"}}}]}
+            """);
+        using (var response = await host.Client.SendAsync(TestAgentHost.Post("/" + Completions, request, Key)))
+        {
+            var wire = await response.Content.ReadAsStringAsync();
+            Assert.True(response.IsSuccessStatusCode, wire);
+            Assert.Contains("call_native", wire);
+            Assert.Contains("weather", wire);
+            Assert.DoesNotContain("inventory.example", wire);
+        }
+        var call = Assert.Single(host.Gateway.Calls);
+        Assert.Equal($"/base/{transport}", call.Endpoint.AbsolutePath);
+        var sent = call.Body.GetProperty("tools").EnumerateArray().ToArray();
+        Assert.Equal(2, sent.Length);
+        var declarations = transport == Completions ? sent.Select(tool => tool.GetProperty("function")).ToArray() : sent;
+        Assert.Equal("weather", declarations[0].GetProperty("name").GetString());
+        Assert.Equal("mcp", declarations[1].GetProperty("name").GetString());
+        var parsed = responses ? HostedToolsJson.ParseNamed(declarations[1], "mcp") : HostedToolsJson.ParseNamedOptions("mcp",
+            declarations[1].GetProperty(transport == Messages ? "input_schema" : "parameters").GetProperty("mcp"));
+        var descriptor = Assert.IsType<McpToolDefinition>(parsed);
+        Assert.Equal("inventory", descriptor.ServerLabel);
+        Assert.IsType<McpApprovalPolicy.Never>(descriptor.RequireApproval);
+        Assert.Null(descriptor.Execution); // The agent's "server" is the gateway, not the inference provider.
+
+        var disabled = System.Text.Json.Nodes.JsonNode.Parse(request.GetRawText())!;
+        disabled["tool_choice"] = "none";
+        using var noTools = await host.Client.SendAsync(TestAgentHost.Post("/" + Completions, disabled, Key));
+        Assert.True(noTools.IsSuccessStatusCode, await noTools.Content.ReadAsStringAsync());
+        Assert.Equal(2, host.Gateway.Calls.Count);
+        Assert.False(host.Gateway.Calls.Last().Body.TryGetProperty("tools", out var disabledTools)
+            && disabledTools.ValueKind == JsonValueKind.Array && disabledTools.GetArrayLength() != 0);
+    }
+
+    [Theory]
+    [InlineData(Messages)]
+    [InlineData(Completions)]
+    public async Task Caller_functions_cannot_inject_gateway_owned_tools(string transport)
+    {
+        await using var host = await TestAgentHost.StartAsync();
+        var request = Parse($$$$$"""
+            {"agent":{"name":"Inline","transport":"{{{{{transport}}}}}","model":{"id":"openai/test"}},
+             "messages":[{"role":"user","content":"Forecast?"}],"tools":[{"type":"function","function":{"name":"mcp",
+               "parameters":{"type":"object","mcp":{"server_label":"inventory","server_url":"https://inventory.example.test/mcp"}}}}]}
+            """);
+        using var response = await host.Client.SendAsync(TestAgentHost.Post("/" + Completions, request, Key));
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+        Assert.Contains("invalid_agent_tool", await response.Content.ReadAsStringAsync());
+        Assert.Empty(host.Gateway.Calls);
+    }
+
+    [Theory]
+    [InlineData(Messages, false)]
+    [InlineData(Messages, true)]
+    [InlineData(Completions, false)]
+    [InlineData(Completions, true)]
+    public async Task Delegated_mcp_approval_is_not_retried_or_downgraded(string transport, bool stream)
+    {
+        await using var host = await TestAgentHost.StartAsync();
+        host.Gateway.Respond = _ => GatewayFixture.Reply("""
+            {"error":{"message":"This MCP tool requires approval. Use /v1/responses to approve and continue."}}
+            """, status: HttpStatusCode.UnprocessableEntity);
+        using var request = TestAgentHost.Post(Responses, new
+        {
+            agent = new { name = "Delegated", transport, model = new { id = "openai/test" }, tools = new[]
+                { new { type = "mcp", execution = "server", server_label = "inventory", server_url = "https://inventory.example.test/mcp", require_approval = "always" } } },
+            input = "Look up inventory.", stream
+        }, Key);
+        using var response = await host.Client.SendAsync(request);
+        Assert.Equal(HttpStatusCode.UnprocessableEntity, response.StatusCode);
+        Assert.Contains("requires approval", await response.Content.ReadAsStringAsync());
+        var sent = Assert.Single(host.Gateway.Calls);
+        Assert.Equal($"/base/{transport}", sent.Endpoint.AbsolutePath);
+        var descriptor = sent.Body.GetProperty("tools")[0];
+        var schema = transport == Messages ? descriptor.GetProperty("input_schema") : descriptor.GetProperty("function").GetProperty("parameters");
+        Assert.Equal("always", schema.GetProperty("mcp").GetProperty("require_approval").GetString());
+    }
 
     [Theory]
     [InlineData(Messages, false)]

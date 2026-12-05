@@ -53,7 +53,7 @@ internal sealed class AgentBrowserTools
         catch (ToolApprovalSignatureException error) { throw new AgentRequestException(error.Message); }
     }
 
-    public void Replay(Role role, ToolInvocationPart tool, List<AIContent> parts)
+    public FunctionResultContent Replay(Role role, ToolInvocationPart tool, List<AIContent> parts)
     {
         var name = tool.ToolName ?? (tool.Type.StartsWith("tool-", StringComparison.Ordinal) ? tool.Type[5..] : null);
         if (role != Role.assistant || tool.ProviderExecuted == true || name is null || !declarations.ContainsKey(name)
@@ -64,13 +64,13 @@ internal sealed class AgentBrowserTools
         if (!approved && tool.State is "approval-responded" or "output-denied")
         {
             parts.Add(new FunctionCallContent(id, name, arguments));
-            parts.Add(new FunctionResultContent(id, "The user declined to run this tool."));
+            return new(id, "The user declined to run this tool.");
         }
         else if (approved && tool.State is "output-available" or "output-error" or "approval-responded"
             && (tool.Output is not null || tool.ErrorText is not null))
         {
             parts.Add(new FunctionCallContent(id, name, arguments));
-            parts.Add(new FunctionResultContent(id, tool.ErrorText ?? tool.Output));
+            return new(id, tool.ErrorText ?? tool.Output);
         }
         else throw new AgentRequestException("Browser tools require execution approval and a result before continuing.");
     }

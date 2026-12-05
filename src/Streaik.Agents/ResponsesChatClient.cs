@@ -32,7 +32,7 @@ internal sealed class ResponsesChatClient(HttpClient gateway, string agentId, Ag
         UsageDetails? usage = null;
         for (var round = 0; ; round++)
         {
-            result = await gateway.GetResponses(CreateRequest(input, options, stream: false, continuation), providerId: null,
+            result = await gateway.GetResponses(CreateRequest(input, RoundOptions(options, round), stream: false, continuation), providerId: null,
                 relativeUrl: Agent.DefaultTransport, headers: headers, ct: cancellationToken);
             CheckResult(result);
             AccountFor(result, ref usage);
@@ -76,7 +76,7 @@ internal sealed class ResponsesChatClient(HttpClient gateway, string agentId, Ag
             var hasText = false;
             ResponseResult? result = null;
             HostedToolActivity? gatewayCall = null;
-            await foreach (var part in gateway.GetResponsesUpdates(CreateRequest(input, options, stream: true, continuation),
+            await foreach (var part in gateway.GetResponsesUpdates(CreateRequest(input, RoundOptions(options, round), stream: true, continuation),
                 providerId: string.Empty, relativeUrl: Agent.DefaultTransport, headers: streamHeaders, ct: cancellationToken))
             {
                 if (part is ResponseOutputTextDelta { Delta.Length: > 0 } delta)
@@ -185,6 +185,9 @@ internal sealed class ResponsesChatClient(HttpClient gateway, string agentId, Ag
             return await execution.IssueAsync(model.Id, new("local", approval.ServerLabel, approval.ToolName, approval.CallId), approval.Input, ct);
         if (outcome is not McpCallOutcome.Completed completed)
             throw new AgentRequestException("This MCP call requires approval before execution and was not dispatched.", "mcp_approval_required");
+        // Stateless Responses can replay reasoning only when the provider returned its encrypted payload.
+        input.AddRange(result.OutputItems.OfType<ResponseReasoningItem>().Where(item => !string.IsNullOrWhiteSpace(item.EncryptedContent))
+            .Select(item => new ResponseReasoningItem { Id = item.Id, EncryptedContent = item.EncryptedContent }));
         if (GetText(result) is { Length: > 0 } text)
             input.Add(new ResponseInputMessage { Role = ResponseRole.Assistant, Content = new ResponseMessageContent([new OutputTextPart(text)]) });
         input.Add(new ResponseFunctionCallItem { CallId = call.CallId, Name = call.Name, Arguments = call.Arguments });
@@ -334,6 +337,14 @@ internal sealed class ResponsesChatClient(HttpClient gateway, string agentId, Ag
     {
         items.Add(new ResponseFunctionCallItem { CallId = call.CallId, Name = HostedToolTurn.McpFunctionName("", call.Server, call.Name), Arguments = input.GetRawText() });
         items.Add(new ResponseFunctionCallOutputItem { CallId = call.CallId, Output = output.ValueKind == JsonValueKind.String ? output.GetString()! : output.GetRawText() });
+    }
+
+    private static ChatOptions? RoundOptions(ChatOptions? options, int round)
+    {
+        if (round == 0 || options?.ToolMode is not RequiredChatToolMode { RequiredFunctionName: null }) return options;
+        var followUp = options.Clone();
+        followUp.ToolMode = ChatToolMode.Auto;
+        return followUp;
     }
 
     private ResponseRequest CreateRequest(IEnumerable<ResponseInputItem> input, ChatOptions? options, bool stream, Continuation continuation)

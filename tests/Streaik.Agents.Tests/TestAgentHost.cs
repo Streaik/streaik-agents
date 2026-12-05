@@ -190,7 +190,7 @@ internal sealed class GatewayFixture : HttpMessageHandler
         [new { id = "msg_fixture", type = "message", role = "assistant", content = new[] { new { type = "output_text", text } } }]);
 
     public static HttpResponseMessage Native(GatewayCall call, string text = "Hello there", string? tool = null, string id = "call_native",
-        string arguments = "{\"city\":\"Lyon\"}", bool limit = false, bool terminate = true)
+        string arguments = "{\"city\":\"Lyon\"}", bool limit = false, bool terminate = true, bool includeReplay = false)
     {
         return call.Endpoint.AbsolutePath.EndsWith("/v1/messages", StringComparison.Ordinal) ? Messages() : Chat();
 
@@ -198,21 +198,28 @@ internal sealed class GatewayFixture : HttpMessageHandler
         {
             var reason = limit ? "max_tokens" : tool is null ? "end_turn" : "tool_use";
             var usage = new { input_tokens = 3, output_tokens = 2, cache_read_input_tokens = 2, cache_creation_input_tokens = 1 };
+            var thinking = new { type = "thinking", thinking = "private-thought", signature = "private-signature" };
+            var toolIndex = includeReplay ? 1 : 0;
             if (!call.Body.GetProperty("stream").GetBoolean())
             {
                 object block = tool is null ? new { type = "text", text } : new { type = "tool_use", id, name = tool, input = JsonSerializer.Deserialize<JsonElement>(arguments) };
                 return Reply(JsonSerializer.Serialize(new { id = "msg_fixture", type = "message", role = "assistant", model = "fixture",
-                    content = new[] { block }, stop_reason = reason, usage, metadata = NativeCost() }));
+                    content = includeReplay ? new[] { thinking, block } : new[] { block }, stop_reason = reason, usage, metadata = NativeCost() }));
             }
             object start = tool is null ? new { type = "text", text = "" } : new { type = "tool_use", id, name = tool, input = new { } };
-            string Delta(string fragment) => Frame(new { type = "content_block_delta", index = 0, delta = tool is null
+            string Delta(string fragment) => Frame(new { type = "content_block_delta", index = toolIndex, delta = tool is null
                 ? (object)new { type = "text_delta", text = fragment } : new { type = "input_json_delta", partial_json = fragment } }, "content_block_delta");
             var value = tool is null ? text : arguments;
             return Reply(Frame(new { type = "message_start", message = new { id = "msg_fixture", type = "message", model = "fixture",
                     role = "assistant", content = Array.Empty<object>(), usage = new { input_tokens = 3, output_tokens = 1, cache_read_input_tokens = 2 } } }, "message_start")
-                + Frame(new { type = "content_block_start", index = 0, content_block = start }, "content_block_start")
+                + (includeReplay
+                    ? Frame(new { type = "content_block_start", index = 0, content_block = new { type = "thinking", thinking = "" } })
+                        + Frame(new { type = "content_block_delta", index = 0, delta = new { type = "thinking_delta", thinking = thinking.thinking } })
+                        + Frame(new { type = "content_block_delta", index = 0, delta = new { type = "signature_delta", signature = thinking.signature } })
+                        + Frame(new { type = "content_block_stop", index = 0 }) : "")
+                + Frame(new { type = "content_block_start", index = toolIndex, content_block = start }, "content_block_start")
                 + Delta(value[..(value.Length / 2)]) + Delta(value[(value.Length / 2)..])
-                + Frame(new { type = "content_block_stop", index = 0 }, "content_block_stop")
+                + Frame(new { type = "content_block_stop", index = toolIndex }, "content_block_stop")
                 + Frame(new { type = "message_delta", delta = new { stop_reason = reason }, usage = new { output_tokens = 2, cache_creation_input_tokens = 1 } }, "message_delta")
                 + (terminate ? Frame(new { type = "message_stop", metadata = NativeCost() }, "message_stop") : ""), stream: true);
         }
@@ -221,10 +228,12 @@ internal sealed class GatewayFixture : HttpMessageHandler
         {
             var reason = limit ? "length" : tool is null ? "stop" : "tool_calls";
             var usage = new { prompt_tokens = 6, completion_tokens = 2, total_tokens = 8, prompt_tokens_details = new { cached_tokens = 2, cache_write_tokens = 1 } };
+            var googleInteractionsReplay = includeReplay ? new { model = "fixture", steps = new[] { "private-replay" } } : null;
             if (!call.Body.GetProperty("stream").GetBoolean())
             {
                 object message = tool is null ? new { role = "assistant", content = text }
-                    : new { role = "assistant", tool_calls = new[] { new { id, type = "function", function = new { name = tool, arguments } } } };
+                    : new { role = "assistant", tool_calls = new[] { new { id, type = "function", function = new { name = tool, arguments } } },
+                        googleInteractionsReplay, reasoning_content = includeReplay ? "private-thought" : null };
                 return Reply(JsonSerializer.Serialize(new { id = "chatcmpl_fixture", model = "fixture",
                     choices = new[] { new { index = 0, message, finish_reason = reason } }, usage, metadata = NativeCost() }));
             }
@@ -233,7 +242,9 @@ internal sealed class GatewayFixture : HttpMessageHandler
             var chunks = tool is null ? Chunk(new { content = text[..(text.Length / 2)] }) + Chunk(new { content = text[(text.Length / 2)..] })
                 : Chunk(new { tool_calls = new[] { new { index = 0, id, type = "function", function = new { name = tool, arguments = arguments[..(arguments.Length / 2)] } } } })
                     + Chunk(new { tool_calls = new[] { new { index = 0, function = new { arguments = arguments[(arguments.Length / 2)..] } } } });
-            return Reply(Chunk(new { role = "assistant" }) + chunks + Chunk(new { }, reason)
+            return Reply(Chunk(new { role = "assistant" }) + (includeReplay ? Chunk(new { reasoning_content = "private-" }) : "") + chunks
+                + (includeReplay ? Chunk(new { reasoning_content = "thought" }) : "")
+                + Frame(new { choices = new[] { new { index = 0, delta = new { }, finish_reason = reason } }, googleInteractionsReplay })
                 + Frame(new { choices = Array.Empty<object>(), usage, metadata = NativeCost() }) + (terminate ? "data: [DONE]\n\n" : ""), stream: true);
         }
 

@@ -6,6 +6,7 @@ using System.Runtime.CompilerServices;
 using System.Text.Json;
 using Microsoft.Extensions.AI;
 using Streaik.Responses;
+using Streaik.Tools;
 
 namespace Streaik.Agents;
 
@@ -18,7 +19,7 @@ internal sealed class AgentGatewayHttpException(HttpStatusCode status, string? d
 internal sealed record NativeFunction(string Name, string? Description, JsonElement Schema);
 internal sealed record NativeCall(string? Id, string? Name, string? Arguments);
 internal sealed record NativeRequest(AgentModel Model, List<ChatMessage> History, string? Instructions, ChatOptions? Options,
-    IReadOnlyList<NativeFunction> Tools, ChatToolMode? ToolMode, bool? Parallel, bool Stream);
+    IReadOnlyList<NativeFunction> Tools, IReadOnlyList<NativeFunction> GatewayTools, ChatToolMode? ToolMode, bool? Parallel, bool Stream);
 
 internal sealed class NativeRound
 {
@@ -130,6 +131,21 @@ internal abstract class NativeGatewayProtocol
     protected static int? TokenLimit(Dictionary<string, JsonElement> fields, string name)
         => !fields.TryGetValue(name, out var value) ? null
             : value.ValueKind == JsonValueKind.Number && value.TryGetInt32(out var tokens) && tokens > 0 ? tokens : throw InvalidOptions();
+
+    internal static NativeFunction GatewayTool(HostedToolDefinition tool)
+    {
+        var descriptor = JsonSerializer.SerializeToElement(tool, HostedToolsJson.Options);
+        var name = descriptor.GetProperty("type").GetString()!;
+        var options = descriptor.EnumerateObject().Where(field => field.Name != "type")
+            .ToDictionary(field => field.Name, field => field.Value, StringComparer.Ordinal);
+        // The gateway extracts these named schema options before the tool list reaches the provider.
+        return new(name, null, JsonSerializer.SerializeToElement(new Dictionary<string, object>
+        {
+            ["type"] = "object", [name] = options
+        }));
+    }
+
+    internal static bool IsGatewayToolMarker(string name) => HostedToolsJson.IsHostedKind(name) || name == SelectModelDefinition.Name;
 
     protected static string ResultText(FunctionResultContent result) => result.Result switch
     {

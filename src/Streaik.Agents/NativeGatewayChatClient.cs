@@ -25,7 +25,7 @@ internal sealed class NativeGatewayChatClient(NativeGatewayProtocol protocol, Ht
         for (var round = 0; ; round++)
         {
             // Search/discovery tools can change the catalog between rounds.
-            var input = BuildRequest(history.Messages, options, stream: false);
+            var input = BuildRequest(history.Messages, options, stream: false, continuing: round != 0);
             var result = await ReadRoundAsync(input, cancellationToken);
             var calls = ReadCalls(input, result, round);
             Account(result, ref usage);
@@ -53,7 +53,7 @@ internal sealed class NativeGatewayChatClient(NativeGatewayProtocol protocol, Ht
         UsageDetails? usage = null;
         for (var round = 0; ; round++)
         {
-            var input = BuildRequest(history.Messages, options, stream: true);
+            var input = BuildRequest(history.Messages, options, stream: true, continuing: round != 0);
             var result = new NativeRound();
             var text = new StringBuilder();
             await foreach (var delta in ReadStreamAsync(input, result, cancellationToken))
@@ -130,15 +130,18 @@ internal sealed class NativeGatewayChatClient(NativeGatewayProtocol protocol, Ht
 
     private AgentUpstreamStreamException Failure(string? message) => new(Sanitize(message));
 
-    private NativeRequest BuildRequest(List<ChatMessage> history, ChatOptions? options, bool stream)
+    private NativeRequest BuildRequest(List<ChatMessage> history, ChatOptions? options, bool stream, bool continuing)
     {
         var effective = options?.Clone() ?? defaults?.Clone() ?? new ChatOptions();
         effective.MaxOutputTokens ??= defaults?.MaxOutputTokens;
         effective.Temperature ??= defaults?.Temperature;
         effective.TopP ??= defaults?.TopP;
         effective.StopSequences ??= defaults?.StopSequences;
+        // A local invocation has already satisfied a generic required choice. Give the model a chance to answer.
+        if (continuing && effective.ToolMode is RequiredChatToolMode { RequiredFunctionName: null }) effective.ToolMode = ChatToolMode.Auto;
         var mode = effective.ToolMode;
         List<NativeFunction> tools = [];
+        List<NativeFunction> gatewayTools = [];
         var instructions = effective.Instructions;
         if (mode is not NoneChatToolMode)
         {
@@ -151,13 +154,21 @@ internal sealed class NativeGatewayChatClient(NativeGatewayProtocol protocol, Ht
                 if (hosted.Instructions is { } catalog)
                     instructions = string.IsNullOrWhiteSpace(instructions) ? catalog : $"{instructions}\n\n{catalog}";
             }
+            // A named ordinary function choice excludes gateway-owned tools for that model round.
+            if (mode is not RequiredChatToolMode { RequiredFunctionName: not null })
+                gatewayTools.AddRange(target.Tools.Server.Select(NativeGatewayProtocol.GatewayTool));
         }
         if (tools.Select(tool => tool.Name).Distinct(StringComparer.Ordinal).Count() != tools.Count)
             throw new AgentRequestException("A function name collides with an agent-hosted tool.", "invalid_agent_tool");
-        if (mode is RequiredChatToolMode required && (tools.Count == 0 || required.RequiredFunctionName is { } only && !tools.Any(tool => tool.Name == only)))
+        if (tools.Any(tool => (tool.Schema.ValueKind == JsonValueKind.Object && tool.Schema.EnumerateObject()
+                .Any(field => NativeGatewayProtocol.IsGatewayToolMarker(field.Name))) || gatewayTools.Any(gatewayTool => gatewayTool.Name == tool.Name)))
+            throw new AgentRequestException("Function tools cannot use gateway-hosted tool options or collide with gateway tool names.", "invalid_agent_tool");
+        if (mode is RequiredChatToolMode required && (tools.Count + gatewayTools.Count == 0
+                || required.RequiredFunctionName is { } only && !tools.Any(tool => tool.Name == only)))
             throw new AgentRequestException("Required tool choices must reference declared function tools.", "invalid_agent_tool");
-        bool? parallel = tools.Count == 0 ? null : hosted is not null ? false : effective.AllowMultipleToolCalls;
-        return new(target.Model, history, instructions, effective, tools, mode, parallel, stream);
+        bool? parallel = tools.Count + gatewayTools.Count == 0 ? null
+            : hosted is not null || gatewayTools.Count != 0 ? false : effective.AllowMultipleToolCalls;
+        return new(target.Model, history, instructions, effective, tools, gatewayTools, mode, parallel, stream);
     }
 
     private List<FunctionCallContent> ReadCalls(NativeRequest input, NativeRound result, int round)

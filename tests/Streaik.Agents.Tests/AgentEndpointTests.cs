@@ -183,19 +183,26 @@ public sealed class AgentEndpointTests
     }
 
     [Theory]
-    [InlineData(true)]
-    [InlineData(false)]
-    public async Task Browser_calls_get_a_signed_approval_and_only_reviewed_output_is_forwarded(bool approved)
+    [InlineData("v1/responses", true)]
+    [InlineData("v1/responses", false)]
+    [InlineData("v1/messages", true)]
+    [InlineData("v1/messages", false)]
+    [InlineData("v1/chat/completions", true)]
+    [InlineData("v1/chat/completions", false)]
+    public async Task Browser_calls_get_a_signed_approval_and_only_reviewed_output_is_forwarded(string transport, bool approved)
     {
         await using var host = await TestAgentHost.StartAsync();
-        var request = JsonNode.Parse("""
-            {"model":"GreetingAgent","id":"test-browser","tools":[{"name":"browser_lookup","inputSchema":{"type":"object"}}],
+        var request = JsonNode.Parse($$$"""
+            {"agent":{"name":"Browser","transport":"{{{transport}}}","model":{"id":"openai/test"}},
+             "id":"test-browser","tools":[{"name":"browser_lookup","inputSchema":{"type":"object"}}],
              "messages":[{"id":"u","role":"user","parts":[{"type":"text","text":"look up"}]}]}
             """)!;
-        host.Gateway.Respond = call => call.Body.GetProperty("input").EnumerateArray().Any(item =>
-            item.TryGetProperty("type", out var kind) && kind.ValueEquals("function_call_output"))
-            ? GatewayFixture.Text(call, "done") : GatewayFixture.Complete(call,
-            [new { type = "function_call", call_id = "call_browser", name = "browser_lookup", arguments = "{\"query\":\"q\"}" }]);
+        var native = transport != "v1/responses";
+        var rounds = 0;
+        host.Gateway.Respond = call => ++rounds == 1
+            ? native ? GatewayFixture.Native(call, tool: "browser_lookup", id: "call_browser", arguments: "{\"query\":\"q\"}")
+                : GatewayFixture.Complete(call, [new { type = "function_call", call_id = "call_browser", name = "browser_lookup", arguments = "{\"query\":\"q\"}" }])
+            : native ? GatewayFixture.Native(call, "tool done.") : GatewayFixture.Text(call, "tool done.");
         using var first = await host.Client.SendAsync(TestAgentHost.Post(Chat, request, "alice-key"));
         var events = Events(await first.Content.ReadAsStringAsync(), out _);
         var call = Assert.Single(events, part => EventType(part) == "tool-input-available");
@@ -210,13 +217,50 @@ public sealed class AgentEndpointTests
         request["messages"]!.AsArray().Add(new JsonObject { ["id"] = "a", ["role"] = "assistant", ["parts"] = new JsonArray(invocation) });
         using var resumed = await host.Client.SendAsync(TestAgentHost.Post(Chat, request, "alice-key"));
         Assert.Contains("done", await resumed.Content.ReadAsStringAsync());
-        var forwarded = host.Gateway.Calls.Last().Body.GetProperty("input").EnumerateArray()
-            .Single(item => item.TryGetProperty("type", out var type) && type.ValueEquals("function_call_output"));
-        Assert.Equal(approved ? "private" : "The user declined to run this tool.", forwarded.GetProperty("output").GetString());
+        var upstream = host.Gateway.Calls.ToArray();
+        Assert.All(upstream, upstreamCall => Assert.Equal($"/base/{transport}", upstreamCall.Endpoint.AbsolutePath));
+        var resent = upstream[1].Body;
+        var forwarded = transport switch
+        {
+            "v1/responses" => resent.GetProperty("input").EnumerateArray()
+                .Single(item => item.TryGetProperty("type", out var type) && type.ValueEquals("function_call_output")).GetProperty("output"),
+            "v1/messages" => resent.GetProperty("messages").EnumerateArray().Last().GetProperty("content")[0].GetProperty("content"),
+            _ => resent.GetProperty("messages").EnumerateArray()
+                .Single(item => item.GetProperty("role").ValueEquals("tool")).GetProperty("content")
+        };
+        Assert.Equal(approved ? "private" : "The user declined to run this tool.", forwarded.GetString());
         invocation["input"]!["query"] = "tampered";
         using var invalid = await host.Client.SendAsync(TestAgentHost.Post(Chat, request, "alice-key"));
         Assert.Equal(HttpStatusCode.BadRequest, invalid.StatusCode);
         Assert.Equal(2, host.Gateway.Calls.Count);
+    }
+
+    [Theory]
+    [InlineData("v1/messages")]
+    [InlineData("v1/chat/completions")]
+    public async Task Parallel_browser_results_replay_as_one_assistant_turn(string transport)
+    {
+        await using var host = await TestAgentHost.StartAsync(signingSecret: null);
+        host.Gateway.Respond = call => GatewayFixture.Native(call, "tool done.");
+        var body = JsonNode.Parse($$$"""
+            {"agent":{"name":"Browser","transport":"{{{transport}}}","model":{"id":"openai/test"}},"id":"parallel-browser",
+             "tools":[{"name":"browser_lookup","inputSchema":{"type":"object"}}],
+             "messages":[{"id":"u","role":"user","parts":[{"type":"text","text":"Look up both items."}]},
+                         {"id":"a","role":"assistant","parts":[
+                          {"type":"dynamic-tool","toolName":"browser_lookup","toolCallId":"call_one","state":"output-available","input":{},"output":"One","approval":{"id":"one","approved":true}},
+                          {"type":"dynamic-tool","toolName":"browser_lookup","toolCallId":"call_two","state":"output-available","input":{},"output":"Two","approval":{"id":"two","approved":true}}]}]}
+            """)!;
+        using var request = TestAgentHost.Post(Chat, body, "alice-key");
+        using var response = await host.Client.SendAsync(request);
+        Assert.Contains("done.", await response.Content.ReadAsStringAsync());
+        var calls = Assert.Single(host.Gateway.Calls).Body.GetProperty("messages").EnumerateArray().ToArray();
+        var assistant = Assert.Single(calls, message => message.GetProperty("role").ValueEquals("assistant"));
+        var messages = transport == "v1/messages";
+        var toolCalls = assistant.GetProperty(messages ? "content" : "tool_calls").EnumerateArray();
+        Assert.Equal(new[] { "call_one", "call_two" }, toolCalls.Select(call => call.GetProperty("id").GetString()));
+        var results = messages ? calls[^1].GetProperty("content").EnumerateArray().ToArray()
+            : calls.Where(message => message.GetProperty("role").ValueEquals("tool")).ToArray();
+        Assert.Equal(new[] { "call_one", "call_two" }, results.Select(result => result.GetProperty(messages ? "tool_use_id" : "tool_call_id").GetString()));
     }
 
     [Theory]

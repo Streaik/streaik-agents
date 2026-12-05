@@ -27,7 +27,7 @@ public sealed class AgentSkillTests
         const string callId = "call_native";
         var calls = 0;
         host.Gateway.Respond = call => ++calls == 1
-            ? GatewayFixture.Native(call, tool: SkillToolSet.ActivateSkill, id: callId, arguments: "{\"skill_id\":\"planning\"}")
+            ? GatewayFixture.Native(call, tool: SkillToolSet.ActivateSkill, id: callId, arguments: "{\"skill_id\":\"planning\"}", includeReplay: true)
             : GatewayFixture.Native(call, "Skill run complete");
         using var request = TestAgentHost.Post(stream ? Chat : Responses, new
         {
@@ -41,6 +41,7 @@ public sealed class AgentSkillTests
         using var response = await host.Client.SendAsync(request);
         var wire = await response.Content.ReadAsStringAsync();
         Assert.True(response.IsSuccessStatusCode, wire);
+        Assert.DoesNotContain("private-", wire);
         if (stream)
         {
             Assert.Contains("Skill run", wire);
@@ -60,7 +61,11 @@ public sealed class AgentSkillTests
         Assert.Equal("assistant", assistant.GetProperty("role").GetString());
         if (transport == "v1/messages")
         {
-            var toolUse = Assert.Single(assistant.GetProperty("content").EnumerateArray());
+            var blocks = assistant.GetProperty("content").EnumerateArray().ToArray();
+            Assert.Equal(2, blocks.Length);
+            Assert.Equal("private-thought", blocks[0].GetProperty("thinking").GetString());
+            Assert.Equal("private-signature", blocks[0].GetProperty("signature").GetString());
+            var toolUse = blocks[1];
             Assert.Equal("tool_use", toolUse.GetProperty("type").GetString());
             Assert.Equal(callId, toolUse.GetProperty("id").GetString());
             Assert.Equal(SkillToolSet.ActivateSkill, toolUse.GetProperty("name").GetString());
@@ -72,6 +77,8 @@ public sealed class AgentSkillTests
         }
         else
         {
+            Assert.Equal("private-thought", assistant.GetProperty("reasoning_content").GetString());
+            Assert.Equal("private-replay", assistant.GetProperty("googleInteractionsReplay").GetProperty("steps")[0].GetString());
             var toolCall = Assert.Single(assistant.GetProperty("tool_calls").EnumerateArray());
             Assert.Equal(callId, toolCall.GetProperty("id").GetString());
             Assert.Equal(SkillToolSet.ActivateSkill, toolCall.GetProperty("function").GetProperty("name").GetString());
@@ -83,6 +90,37 @@ public sealed class AgentSkillTests
         var usage = AgentAccountingTests.Terminal(wire, chat: stream, stream: stream);
         Assert.Equal(16, (int?)usage["usage"]![stream ? "totalTokens" : "total_tokens"]);
         Assert.Equal(0.008m, (decimal?)usage[stream ? "providerMetadata" : "metadata"]!["gateway"]!["cost"]);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Responses_replays_encrypted_reasoning_for_agent_local_tool_rounds(bool stream)
+    {
+        await using var host = await TestAgentHost.StartAsync();
+        var rounds = 0;
+        host.Gateway.Respond = call => ++rounds == 1
+            ? GatewayFixture.Complete(call, [
+                new { type = "reasoning", id = "rs_fixture", encrypted_content = "private-reasoning-payload", summary = Array.Empty<object>() },
+                new { type = "function_call", name = SkillToolSet.ActivateSkill, call_id = "call_skill", arguments = "{\"skill_id\":\"planning\"}" }])
+            : GatewayFixture.Text(call, "Skill completed");
+        using var request = TestAgentHost.Post(Responses, new
+        {
+            input = "Make a plan.", stream,
+            agent = new { name = "SkillAgent", model = new { id = "openai/test" }, tools = new[]
+                { new { type = "skills", skills = new[] { Inline(Bundle("planning", "Plan.", InlineInstructions)) } } } }
+        }, "answer-key");
+        using var response = await host.Client.SendAsync(request);
+        var wire = await response.Content.ReadAsStringAsync();
+        Assert.True(response.IsSuccessStatusCode, wire);
+        Assert.Contains("Skill completed", wire);
+        Assert.DoesNotContain("private-reasoning-payload", wire);
+        var upstream = host.Gateway.Calls.ToArray();
+        Assert.Equal(2, upstream.Length);
+        var input = upstream[1].Body.GetProperty("input").EnumerateArray().ToArray();
+        Assert.Equal("private-reasoning-payload", input[^3].GetProperty("encrypted_content").GetString());
+        Assert.Equal("call_skill", input[^2].GetProperty("call_id").GetString());
+        Assert.Equal("call_skill", input[^1].GetProperty("call_id").GetString());
     }
 
     [Fact]

@@ -40,8 +40,8 @@ public sealed partial class AgentRuntime(HttpClient gateway, HostedToolAccess? h
             throw new AgentRequestException("An agent needs an answer model; decision models only select an answer model.");
         var transport = GetTransport(agent);
         var tools = AgentHostedTools.Read(agent);
-        if (transport != Agent.DefaultTransport && (tools.Server.Length != 0 || tools.NativeMcp.Length != 0))
-            throw NativeGatewayProtocol.Unsupported("Gateway-hosted tools and provider-executed MCP require the Responses transport.");
+        if (transport != Agent.DefaultTransport && tools.NativeMcp.Length != 0)
+            throw NativeGatewayProtocol.Unsupported("Provider-executed MCP and its approval continuation require the Responses transport.");
     }
 
     internal static string GetTransport(Agent agent) => agent.Transport switch

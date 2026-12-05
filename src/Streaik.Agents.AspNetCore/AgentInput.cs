@@ -156,8 +156,19 @@ internal sealed record AgentInput(IReadOnlyList<Agent> Agents, AgentWorkflow Wor
             _ => throw new AgentRequestException("Unsupported chat message role.")
         };
         var content = new List<AIContent>();
+        List<FunctionResultContent> browserResults = [];
         foreach (var part in message.Parts)
         {
+            if (part is ToolInvocationPart browserCall && !AgentExecutionApproval.IsContinuation(browserCall) && !AgentMcpApprovals.IsReview(browserCall))
+            {
+                browserResults.Add(browser.Replay(message.Role, browserCall, content));
+                continue;
+            }
+            if (part?.Type == "reasoning") continue;
+            // The UI stores an invocation and its result in one part. Rebuild parallel calls as one assistant turn
+            // followed by their results, not as alternating assistant/tool turns.
+            content.AddRange(browserResults);
+            browserResults.Clear();
             if (part is TextUIPart { Text: { } text }) content.Add(new TextContent(text));
             else if (part is ToolInvocationPart decision && AgentExecutionApproval.IsContinuation(decision) && mcp?.Execution is not null)
             {
@@ -165,10 +176,10 @@ internal sealed record AgentInput(IReadOnlyList<Agent> Agents, AgentWorkflow Wor
             }
             else if (part is ToolInvocationPart review && AgentMcpApprovals.IsReview(review) && mcp is not null)
                 content.Add(mcp.Replay(message.Role, review));
-            else if (part is ToolInvocationPart invocation) browser.Replay(message.Role, invocation, content);
-            else if (part?.Type is not ("step-start" or "reasoning"))
+            else if (part?.Type != "step-start")
                 throw new AgentRequestException("Only text chat message parts are supported.");
         }
+        content.AddRange(browserResults);
         return new ChatMessage(role, content);
     }
 

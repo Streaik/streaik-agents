@@ -11,6 +11,8 @@ namespace Streaik.Agents;
 internal sealed class ChatCompletionsGatewayProtocol : NativeGatewayProtocol
 {
     public const string Path = "v1/chat/completions";
+    private const string GoogleReplayKey = "googleInteractionsReplay";
+    private static readonly string[] ReasoningKeys = ["reasoning_content", "reasoning"];
     protected override string Route => Path;
 
     private static readonly string[] ProviderOptions = ["max_completion_tokens", "max_tokens", "temperature", "top_p", "stop",
@@ -38,6 +40,11 @@ internal sealed class ChatCompletionsGatewayProtocol : NativeGatewayProtocol
                     messages.Add(new() { Role = "tool", ToolCallId = result.CallId, Content = new(ResultText(result)) });
                 continue;
             }
+            if (message.Contents.OfType<ChatReplayContent>().SingleOrDefault() is { } replay)
+            {
+                messages.Add(replay.Message);
+                continue;
+            }
             var calls = message.Contents.OfType<FunctionCallContent>().Select(call => (ChatCompletionToolCall)new ChatCompletionMessageToolCall
             {
                 Id = call.CallId, Function = new() { Name = call.Name, Arguments = JsonSerializer.Serialize(call.Arguments ?? new Dictionary<string, object?>()) }
@@ -59,8 +66,9 @@ internal sealed class ChatCompletionsGatewayProtocol : NativeGatewayProtocol
             Temperature = input.Options?.Temperature ?? input.Model.Options?.Temperature, TopP = input.Options?.TopP,
             Stop = input.Options?.StopSequences is { Count: > 0 } stops ? new ChatCompletionStop(stops) : null,
             ParallelToolCalls = input.Parallel,
-            Tools = input.Tools.Select(tool => (ChatCompletionToolDefinition)new ChatCompletionTool
-            { Function = new() { Name = tool.Name, Description = tool.Description, Parameters = tool.Schema, Strict = false } }).ToArray(),
+            Tools = input.Tools.Count + input.GatewayTools.Count == 0 ? null : input.Tools.Concat(input.GatewayTools)
+                .Select(tool => (ChatCompletionToolDefinition)new ChatCompletionTool
+                { Function = new() { Name = tool.Name, Description = tool.Description, Parameters = tool.Schema, Strict = false } }).ToArray(),
             ToolChoiceOption = input.ToolMode switch
             {
                 RequiredChatToolMode { RequiredFunctionName: { } name } => new ChatCompletionNamedToolChoice { Function = new() { Name = name } },
@@ -90,9 +98,22 @@ internal sealed class ChatCompletionsGatewayProtocol : NativeGatewayProtocol
             Gateway = response.MetadataExtensions?.GetValueOrDefault("gateway") ?? default
         };
         if (round.Finish != ChatFinishReason.Length)
-            foreach (var tool in message.ToolCalls ?? [])
+        {
+            var calls = message.ToolCalls?.ToArray() ?? [];
+            foreach (var tool in calls)
                 round.Calls.Add(tool is ChatCompletionMessageToolCall { Type: "function", Function: { } function } call
                     ? new(call.Id, function.Name, function.Arguments) : throw InvalidReply());
+            if (calls.Length != 0)
+            {
+                var fields = new Dictionary<string, JsonElement>(StringComparer.Ordinal);
+                foreach (var key in ReasoningKeys)
+                    if (message.AdditionalProperties?.GetValueOrDefault(key) is { ValueKind: JsonValueKind.String } reasoning)
+                        fields[key] = reasoning;
+                if (message.AdditionalProperties?.GetValueOrDefault(GoogleReplayKey) is { ValueKind: JsonValueKind.Object } google)
+                    fields[GoogleReplayKey] = google;
+                round.Replay = Replay(round.Text, calls, fields);
+            }
+        }
         return round;
     }
 
@@ -100,14 +121,30 @@ internal sealed class ChatCompletionsGatewayProtocol : NativeGatewayProtocol
         Func<string?, AgentUpstreamStreamException> failure, [EnumeratorCancellation] CancellationToken ct)
     {
         var tools = new SortedDictionary<int, ToolFragments>();
+        var textBuffer = new StringBuilder();
+        var reasoning = new Dictionary<string, StringBuilder>(StringComparer.Ordinal);
+        var googleReplay = default(JsonElement);
         await foreach (var data in Frames(stream, ct))
         {
             if (data == "[DONE]")
             {
                 if (round.Finish is null) throw InvalidReply();
                 if (round.Finish != ChatFinishReason.Length)
+                {
+                    var calls = new List<ChatCompletionToolCall>();
                     foreach (var tool in tools.Values)
-                        round.Calls.Add(new(tool.Id.ToString(), tool.Name.ToString(), tool.Arguments.ToString()));
+                    {
+                        var call = new NativeCall(tool.Id.ToString(), tool.Name.ToString(), tool.Arguments.ToString());
+                        round.Calls.Add(call);
+                        calls.Add(new ChatCompletionMessageToolCall { Id = call.Id!, Function = new() { Name = call.Name!, Arguments = call.Arguments! } });
+                    }
+                    if (calls.Count != 0)
+                    {
+                        var fields = reasoning.ToDictionary(field => field.Key, field => JsonSerializer.SerializeToElement(field.Value.ToString()), StringComparer.Ordinal);
+                        if (googleReplay.ValueKind == JsonValueKind.Object) fields[GoogleReplayKey] = googleReplay;
+                        round.Replay = Replay(textBuffer.ToString(), calls, fields);
+                    }
+                }
                 yield break;
             }
             using var json = JsonDocument.Parse(data);
@@ -118,6 +155,8 @@ internal sealed class ChatCompletionsGatewayProtocol : NativeGatewayProtocol
             if (chunk.Usage is not null) round.Usage = Usage(chunk.Usage);
             if (chunk.AdditionalProperties?.GetValueOrDefault("metadata") is { ValueKind: JsonValueKind.Object } metadata
                 && metadata.TryGetProperty("gateway", out var gateway)) round.Gateway = gateway;
+            if (chunk.AdditionalProperties?.GetValueOrDefault(GoogleReplayKey) is { ValueKind: JsonValueKind.Object } replay)
+                googleReplay = replay;
 
             foreach (var choice in chunk.Choices ?? [])
             {
@@ -133,10 +172,30 @@ internal sealed class ChatCompletionsGatewayProtocol : NativeGatewayProtocol
                     tool.Arguments.Append(fragment.Function?.Arguments);
                 }
                 if (choice.FinishReason is { } reason) round.Finish = Finish(reason);
-                if ((delta?.Content ?? delta?.Refusal) is { Length: > 0 } text) yield return text;
+                foreach (var key in ReasoningKeys)
+                    if (delta?.AdditionalProperties?.GetValueOrDefault(key) is { ValueKind: JsonValueKind.String } thought)
+                    {
+                        if (!reasoning.TryGetValue(key, out var buffer)) reasoning.Add(key, buffer = new());
+                        buffer.Append(thought.GetString());
+                    }
+                if ((delta?.Content ?? delta?.Refusal) is { Length: > 0 } text)
+                {
+                    textBuffer.Append(text);
+                    yield return text;
+                }
             }
         }
         throw InvalidReply(); // EOF is not the gateway's terminal marker (including after a finish chunk).
+    }
+
+    // Kept only for the internal, same-run tool continuation. Never emit it as assistant content.
+    private static ChatReplayContent Replay(string text, IEnumerable<ChatCompletionToolCall> calls, Dictionary<string, JsonElement> fields)
+        => new(new WireMessage { Role = "assistant", Content = text.Length > 0 ? new(text) : default,
+            ToolCalls = calls, AdditionalProperties = fields.Count == 0 ? null : fields });
+
+    private sealed class ChatReplayContent(WireMessage message) : AIContent
+    {
+        public WireMessage Message { get; } = message;
     }
 
     private static ResponseUsage? Usage(ChatCompletionUsage? usage) => usage is null ? null : new()
