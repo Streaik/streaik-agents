@@ -44,10 +44,6 @@ jobs:
           path: streaik-tools
       - uses: actions/checkout@v4
         with:
-          repository: Streaik/streaik-decoders
-          path: streaik-decoders
-      - uses: actions/checkout@v4
-        with:
           repository: Streaik/streaik-mcp-servers
           path: streaik-mcp-servers
       - uses: actions/checkout@v4

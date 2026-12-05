@@ -51,12 +51,6 @@ jobs:
           repository: Streaik/streaik-tools
           path: streaik-tools
 
-      - name: Checkout Decoders
-        uses: actions/checkout@v4
-        with:
-          repository: Streaik/streaik-decoders
-          path: streaik-decoders
-
       - name: Checkout MCP servers
         uses: actions/checkout@v4
         with:
