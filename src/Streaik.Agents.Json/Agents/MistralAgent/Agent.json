@@ -1,6 +1,6 @@
 {
   "name": "MistralAgent",
-  "description": "Has access to all Mistral capabilities.",
+  "description": "Mistral chat with high reasoning effort, image generation, and support for browser tools.",
   "instructions": "You are MistralAgent.",
   "owned_by": "Provider",
   "transport": "/v1/chat/completions",
@@ -9,18 +9,10 @@
     "providerMetadata": {
       "tools": [
         {
-          "type": "web_search_premium"
-        },
-        {
           "type": "image_generation"
-        },
-        {
-          "type": "code_interpreter"
         }
       ],
-      "completion_args": {
-        "reasoning_effort": "high"
-      }
+      "reasoning_effort": "high"
     }
   },
   "transcription": {

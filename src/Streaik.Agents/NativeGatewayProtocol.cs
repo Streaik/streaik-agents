@@ -35,8 +35,19 @@ internal sealed class NativeRound
 
 internal abstract class NativeGatewayProtocol
 {
-    private static readonly string[] UnsupportedMetadata = ["background", "previous_response_id", "previousResponseId", "conversation", "multi_agent",
-        "multiAgent", "mcp_servers", "mcpServers", AgentExecutionApproval.ProofsKey, AgentExecutionApproval.HistoryKey];
+    private static readonly HashSet<string> UnsupportedMetadata = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "background", "previous_response_id", "previousResponseId", "conversation", "multi_agent", "multiAgent", "mcp_servers", "mcpServers",
+        AgentExecutionApproval.ProofsKey, AgentExecutionApproval.HistoryKey
+    };
+
+    private static readonly HashSet<string> RuntimeMetadata = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "model", "messages", "input", "system", "instructions", "stream", "stream_options", "store", "tool_choice", "toolChoice",
+        "parallel_tool_calls", "parallelToolCalls", "functions", "function_call", "functionCall", "web_search_options", "webSearchOptions",
+        "n", "modalities", "audio", "headers", "authorization", "api-key", "api_key", "apiKey", "x-api-key",
+        "provider_options", "providerOptions", "provider_metadata", "providerMetadata"
+    };
 
     protected abstract string Route { get; }
     protected abstract HttpContent Encode(NativeRequest request);
@@ -98,32 +109,43 @@ internal abstract class NativeGatewayProtocol
     protected static Dictionary<string, JsonElement> ReadMetadata(AgentModel model, string[] supported)
     {
         var fields = new Dictionary<string, JsonElement>(StringComparer.OrdinalIgnoreCase);
+        var provider = AgentRuntime.GetProvider(model);
         foreach (var (name, value) in model.ProviderMetadata ?? [])
         {
-            if (value.ValueKind is JsonValueKind.Null or JsonValueKind.Undefined) continue;
+            // The configuration is already scoped to the selected model. Do not allow an alternate
+            // options envelope or a native field to override controls owned by the agent runtime.
+            if (RuntimeMetadata.Contains(name) || name.Equals(provider, StringComparison.OrdinalIgnoreCase)
+                || value.ValueKind == JsonValueKind.Undefined) continue;
             var canonical = supported.FirstOrDefault(field => field.Equals(name, StringComparison.OrdinalIgnoreCase));
-            if (UnsupportedMetadata.Contains(name, StringComparer.OrdinalIgnoreCase)
-                || canonical is null && (name.Equals("container", StringComparison.OrdinalIgnoreCase)
-                    || name.Equals("tools", StringComparison.OrdinalIgnoreCase) && (value.ValueKind != JsonValueKind.Array || value.GetArrayLength() != 0)))
+            var special = name.Equals("container", StringComparison.OrdinalIgnoreCase) || name.Equals("tools", StringComparison.OrdinalIgnoreCase);
+            if (UnsupportedMetadata.Contains(name) || canonical is null && special)
+            {
+                if (value.ValueKind == JsonValueKind.Null || name.Equals("tools", StringComparison.OrdinalIgnoreCase)
+                    && value.ValueKind == JsonValueKind.Array && value.GetArrayLength() == 0) continue;
                 throw Unsupported("The configured provider options use tools, continuation, or background features that this agent transport does not support.");
-            if (canonical is not null && !fields.TryAdd(canonical, value))
+            }
+            if (canonical is not null && value.ValueKind == JsonValueKind.Null) continue;
+            if (!fields.TryAdd(canonical ?? name, value))
                 throw InvalidOptions();
         }
         return fields;
     }
 
-    protected static HttpContent EncodeWithOptions<T>(T request, Dictionary<string, JsonElement> fields, JsonSerializerOptions json,
-        bool preserveNativeValues = false)
+    protected static HttpContent EncodeWithOptions<T>(T request, Dictionary<string, JsonElement> fields, JsonSerializerOptions json)
     {
         if (fields.Count == 0) return JsonContent.Create(request, options: json);
         try
         {
             foreach (var field in JsonSerializer.SerializeToElement(request, json).EnumerateObject())
-                if (field.Value.ValueKind != JsonValueKind.Null) fields[field.Name] = field.Value;
+                if (field.Value.ValueKind != JsonValueKind.Null)
+                {
+                    fields.Remove(field.Name);
+                    fields.Add(field.Name, field.Value);
+                }
             var merged = JsonSerializer.SerializeToElement(fields);
-            var typed = merged.Deserialize<T>(json);
-            // Still validate against the protocol model, but avoid losing values (such as explicit nulls) inside native options.
-            return preserveNativeValues ? JsonContent.Create(merged, options: json) : JsonContent.Create(typed, options: json);
+            // Validate known wire fields, but serialize the merged JSON so native values are not normalized away.
+            _ = merged.Deserialize<T>(json);
+            return JsonContent.Create(merged, options: json);
         }
         catch (JsonException) { throw InvalidOptions(); }
     }

@@ -84,7 +84,7 @@ internal sealed class MessagesGatewayProtocol(bool anthropic) : NativeGatewayPro
             System = system.Count > 0 ? new MessagesContent(system) : null,
             Tools = localTools.Count == 0 || fields.ContainsKey("tools") ? null : localTools,
             ToolChoice = choice, OutputConfig = output
-        }, fields, MessagesJson.Default, preserveNativeValues: anthropic);
+        }, fields, MessagesJson.Default);
 
         void Append(string role, IEnumerable<MessageContentBlock> content)
         {

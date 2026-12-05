@@ -183,13 +183,14 @@ public sealed class AgentEndpointTests
     }
 
     [Theory]
-    [InlineData("v1/responses", true)]
-    [InlineData("v1/responses", false)]
-    [InlineData("v1/messages", true)]
-    [InlineData("v1/messages", false)]
-    [InlineData("v1/chat/completions", true)]
-    [InlineData("v1/chat/completions", false)]
-    public async Task Browser_calls_get_a_signed_approval_and_only_reviewed_output_is_forwarded(string transport, bool approved)
+    [InlineData("v1/responses", true, false)]
+    [InlineData("v1/responses", false, false)]
+    [InlineData("v1/messages", true, false)]
+    [InlineData("v1/messages", false, false)]
+    [InlineData("v1/chat/completions", true, false)]
+    [InlineData("v1/chat/completions", false, false)]
+    [InlineData("v1/chat/completions", true, true)]
+    public async Task Browser_calls_get_a_signed_approval_and_only_reviewed_output_is_forwarded(string transport, bool approved, bool mistralReference)
     {
         await using var host = await TestAgentHost.StartAsync();
         var request = JsonNode.Parse($$$"""
@@ -197,6 +198,11 @@ public sealed class AgentEndpointTests
              "id":"test-browser","tools":[{"name":"browser_lookup","inputSchema":{"type":"object"}}],
              "messages":[{"id":"u","role":"user","parts":[{"type":"text","text":"look up"}]}]}
             """)!;
+        if (mistralReference)
+        {
+            request.AsObject().Remove("agent");
+            request["model"] = "MistralAgent";
+        }
         var native = transport != "v1/responses";
         var rounds = 0;
         host.Gateway.Respond = call => ++rounds == 1
@@ -204,7 +210,9 @@ public sealed class AgentEndpointTests
                 : GatewayFixture.Complete(call, [new { type = "function_call", call_id = "call_browser", name = "browser_lookup", arguments = "{\"query\":\"q\"}" }])
             : native ? GatewayFixture.Native(call, "tool done.") : GatewayFixture.Text(call, "tool done.");
         using var first = await host.Client.SendAsync(TestAgentHost.Post(Chat, request, "alice-key"));
-        var events = Events(await first.Content.ReadAsStringAsync(), out _);
+        var wire = await first.Content.ReadAsStringAsync();
+        Assert.True(first.IsSuccessStatusCode, wire);
+        var events = Events(wire, out _);
         var call = Assert.Single(events, part => EventType(part) == "tool-input-available");
         var approval = Assert.Single(events, part => EventType(part) == "tool-approval-request");
         Assert.False(call.GetProperty("providerExecuted").GetBoolean());
@@ -219,6 +227,20 @@ public sealed class AgentEndpointTests
         Assert.Contains("done", await resumed.Content.ReadAsStringAsync());
         var upstream = host.Gateway.Calls.ToArray();
         Assert.All(upstream, upstreamCall => Assert.Equal($"/base/{transport}", upstreamCall.Endpoint.AbsolutePath));
+        if (mistralReference)
+        {
+            Assert.All(upstream, upstreamCall =>
+            {
+                var body = upstreamCall.Body;
+                Assert.Equal("mistral/mistral-medium-3-5", body.GetProperty("model").GetString());
+                Assert.Equal("high", body.GetProperty("reasoning_effort").GetString());
+                var tools = body.GetProperty("tools").EnumerateArray().ToArray();
+                Assert.Equal(2, tools.Length);
+                var function = Assert.Single(tools, tool => tool.GetProperty("type").ValueEquals("function"));
+                Assert.Equal("browser_lookup", function.GetProperty("function").GetProperty("name").GetString());
+                Assert.Single(tools, tool => tool.GetProperty("type").ValueEquals("image_generation"));
+            });
+        }
         var resent = upstream[1].Body;
         var forwarded = transport switch
         {

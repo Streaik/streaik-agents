@@ -13,6 +13,69 @@ public sealed class AgentGatewayTransportTests
     private const string Key = "fixture-provider-secret";
 
     [Theory]
+    [InlineData(Completions, "mistral")]
+    [InlineData(Messages, "anthropic")]
+    public async Task Native_metadata_preserves_provider_json_but_not_runtime_controls(string transport, string provider)
+    {
+        await using var host = await TestAgentHost.StartAsync();
+        host.Gateway.Respond = call => GatewayFixture.Native(call);
+        var request = Parse($$$$$"""
+            {"agent":{"name":"Inline","transport":"{{{{{transport}}}}}","model":{"id":"{{{{{provider}}}}}/test","providerMetadata":{
+              "native_option":{"mode":"example","values":[1,null],"explicit_null":null},"native_null":null,
+              "MODEL":"other/secret","MESSAGES":[{"role":"user","content":"replace"}],"STREAM":true,"STORE":true,
+              "Parallel_Tool_Calls":true,"Tool_Choice":"required","HEADERS":{"authorization":"replace"},
+              "{{{{{provider}}}}}":{"mcp_servers":[{"url":"https://example.test"}]}}}},
+             "messages":[{"role":"user","content":"Original message"}], "tool_choice":"none", "stream":false}
+            """);
+        using var response = await host.Client.SendAsync(TestAgentHost.Post("/" + Completions, request, Key));
+        Assert.True(response.IsSuccessStatusCode, await response.Content.ReadAsStringAsync());
+        var call = Assert.Single(host.Gateway.Calls);
+        Assert.Equal(Key, call.Headers[$"x-{provider}-key"]);
+        var body = call.Body;
+        Assert.Equal($"{provider}/test", body.GetProperty("model").GetString());
+        Assert.False(body.GetProperty("stream").GetBoolean());
+        Assert.Contains("Original message", body.GetProperty("messages").GetRawText());
+        Assert.DoesNotContain("replace", body.GetRawText());
+        Assert.Equal(JsonValueKind.Null, body.GetProperty("native_null").ValueKind);
+        Assert.True(JsonElement.DeepEquals(Parse("""{"mode":"example","values":[1,null],"explicit_null":null}"""), body.GetProperty("native_option")));
+        Assert.DoesNotContain(body.EnumerateObject(), field => new[] { "tool_choice", "parallel_tool_calls", "headers", provider }
+            .Contains(field.Name, StringComparer.OrdinalIgnoreCase));
+    }
+
+    [Fact]
+    public async Task Chat_completions_omits_configured_provider_tools_when_disabled()
+    {
+        await using var host = await TestAgentHost.StartAsync();
+        host.Gateway.Respond = call => GatewayFixture.Native(call);
+        var request = Parse("""
+            {"agent":{"name":"Inline","transport":"v1/chat/completions","model":{"id":"mistral/test","providerMetadata":{
+              "tools":[{"type":"image_generation","tool_configuration":{"include":null}}],"reasoning_effort":"high"}}},
+             "messages":[{"role":"user","content":"Hello"}], "tool_choice":"none"}
+            """);
+        using var response = await host.Client.SendAsync(TestAgentHost.Post("/" + Completions, request, Key));
+        Assert.True(response.IsSuccessStatusCode, await response.Content.ReadAsStringAsync());
+        var body = Assert.Single(host.Gateway.Calls).Body;
+        Assert.Equal("high", body.GetProperty("reasoning_effort").GetString());
+        Assert.False(body.TryGetProperty("tools", out var tools) && tools.ValueKind is not JsonValueKind.Null);
+    }
+
+    [Theory]
+    [InlineData("""{"type":"function","function":{"name":"browser_lookup"}}""")]
+    [InlineData("""{"type":"mcp","server_url":"https://example.test"}""")]
+    public async Task Chat_completions_provider_metadata_cannot_register_callbacks_or_mcp_tools(string descriptor)
+    {
+        await using var host = await TestAgentHost.StartAsync();
+        var request = Parse($$$$"""
+            {"agent":{"name":"Inline","transport":"v1/chat/completions","model":{"id":"mistral/test","providerMetadata":{
+              "tools":[{{{{descriptor}}}}]}}},"messages":[{"role":"user","content":"Hello"}]}
+            """);
+        using var response = await host.Client.SendAsync(TestAgentHost.Post("/" + Completions, request, Key));
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+        Assert.Contains("unsupported_transport_feature", await response.Content.ReadAsStringAsync());
+        Assert.Empty(host.Gateway.Calls);
+    }
+
+    [Theory]
     [InlineData("v1/responses", false)]
     [InlineData("v1/responses", true)]
     [InlineData(Messages, false)]

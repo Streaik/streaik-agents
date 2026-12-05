@@ -17,7 +17,7 @@ internal sealed class ChatCompletionsGatewayProtocol : NativeGatewayProtocol
 
     private static readonly string[] ProviderOptions = ["max_completion_tokens", "max_tokens", "temperature", "top_p", "stop",
         "frequency_penalty", "presence_penalty", "logit_bias", "seed", "service_tier", "reasoning_effort", "verbosity",
-        "prompt_cache_key", "prompt_cache_retention", "prompt_cache_options", "response_format"];
+        "prompt_cache_key", "prompt_cache_retention", "prompt_cache_options", "response_format", "tools"];
 
     protected override HttpContent Encode(NativeRequest input)
     {
@@ -58,6 +58,11 @@ internal sealed class ChatCompletionsGatewayProtocol : NativeGatewayProtocol
                 messages.Add(new() { Role = role, Content = text.Length > 0 ? new(text) : default, ToolCalls = calls.Length > 0 ? calls : null });
         }
 
+        var tools = input.Tools.Concat(input.GatewayTools).Select(tool => new ChatCompletionTool
+            { Function = new() { Name = tool.Name, Description = tool.Description, Parameters = tool.Schema, Strict = false } }).ToArray();
+        if (fields.Remove("tools", out var configured) && input.ToolMode is not (NoneChatToolMode or RequiredChatToolMode { RequiredFunctionName: not null }))
+            MergeHostedTools(fields, configured, tools);
+
         return EncodeWithOptions(new ChatCompletionOptions
         {
             Model = input.Model.Id!, Messages = messages, Stream = input.Stream, Store = false,
@@ -66,9 +71,7 @@ internal sealed class ChatCompletionsGatewayProtocol : NativeGatewayProtocol
             Temperature = input.Options?.Temperature ?? input.Model.Options?.Temperature, TopP = input.Options?.TopP,
             Stop = input.Options?.StopSequences is { Count: > 0 } stops ? new ChatCompletionStop(stops) : null,
             ParallelToolCalls = input.Parallel,
-            Tools = input.Tools.Count + input.GatewayTools.Count == 0 ? null : input.Tools.Concat(input.GatewayTools)
-                .Select(tool => (ChatCompletionToolDefinition)new ChatCompletionTool
-                { Function = new() { Name = tool.Name, Description = tool.Description, Parameters = tool.Schema, Strict = false } }).ToArray(),
+            Tools = tools.Length == 0 || fields.ContainsKey("tools") ? null! : tools,
             ToolChoiceOption = input.ToolMode switch
             {
                 RequiredChatToolMode { RequiredFunctionName: { } name } => new ChatCompletionNamedToolChoice { Function = new() { Name = name } },
@@ -83,6 +86,31 @@ internal sealed class ChatCompletionsGatewayProtocol : NativeGatewayProtocol
                 _ => null
             }
         }, fields, JsonSerializerOptions.Web);
+    }
+
+    private static void MergeHostedTools(Dictionary<string, JsonElement> fields, JsonElement configured, ChatCompletionTool[] functions)
+    {
+        if (configured.ValueKind != JsonValueKind.Array) throw InvalidOptions();
+        if (configured.GetArrayLength() == 0) return;
+        var names = functions.Select(tool => tool.Function.Name).ToHashSet(StringComparer.Ordinal);
+        var tools = JsonSerializer.SerializeToElement<IEnumerable<ChatCompletionToolDefinition>>(functions, JsonSerializerOptions.Web).EnumerateArray().ToList();
+        foreach (var tool in configured.EnumerateArray())
+        {
+            if (tool.ValueKind != JsonValueKind.Object || !tool.TryGetProperty("type", out var typeField)
+                || typeField.ValueKind != JsonValueKind.String || string.IsNullOrWhiteSpace(typeField.GetString())) throw InvalidOptions();
+            var type = typeField.GetString()!;
+            var properties = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (tool.EnumerateObject().Any(field => !properties.Add(field.Name))) throw InvalidOptions();
+            if (type.ToLowerInvariant() is "function" or "custom" or "namespace" or "mcp" or "connector" or "mcp_server" or "select_model"
+                || properties.Contains("function") || properties.Contains("custom") || properties.Contains("authorization")
+                || properties.Contains("server_url") || properties.Contains("server_label"))
+                throw Unsupported("Only provider-hosted tools can be configured in Chat Completions provider options. Register function and MCP tools separately.");
+            var name = tool.TryGetProperty("name", out var nameField) && nameField.ValueKind == JsonValueKind.String ? nameField.GetString() : null;
+            if (names.Contains(type) || name is not null && names.Contains(name))
+                throw new AgentRequestException("A provider tool name collides with a registered function.", "invalid_agent_tool");
+            tools.Add(tool);
+        }
+        fields.Add("tools", JsonSerializer.SerializeToElement(tools));
     }
 
     public override NativeRound Decode(JsonElement body)
