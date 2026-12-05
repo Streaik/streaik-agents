@@ -25,7 +25,7 @@ public sealed class AgentCatalogTests
             ("GoogleAgent", "google/gemini-omni-1.2-flash"),
             ("MistralAgent", "mistral/mistral-medium-3-5"),
             ("OpenAIAgent", ExpectedOpenAIDefaultModel),
-            ("SpaceXAIAgent", "spacexai/grok-4.7")
+            ("SpaceXSIAgent", "spacexsi/grok-4.7")
         }, definitions.Select(agent => (agent.Name, agent.Models?.FirstOrDefault()?.Id ?? agent.Model?.Id)));
         Assert.All(definitions, agent =>
         {

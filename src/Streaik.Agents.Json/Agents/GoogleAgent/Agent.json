@@ -1,6 +1,6 @@
 {
   "name": "GoogleAgent",
-  "description": "You have access to all Google Gemini AI capabilities",
+  "description": "You have access to Google's AI capabilities",
   "instructions": "You are GoogleAgent.",
   "owned_by": "Provider",
   "models": [

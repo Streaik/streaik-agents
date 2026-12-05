@@ -1,11 +1,11 @@
 {
-    "name": "SpaceXAIAgent",
-    "description": "Has access to all default SpaceXAI capabilities.",
-    "instructions": "You are SpaceXAIAgent.",
+    "name": "SpaceXSIAgent",
+    "description": "Has access to all default SpaceXSI capabilities.",
+    "instructions": "You are SpaceXSIAgent.",
     "owned_by": "Provider",
     "transport": "/v1/responses",
     "model": {
-        "id": "spacexai/grok-4.7",
+        "id": "spacexsi/grok-4.7",
         "providerMetadata": {
             "tools": [
                 {
