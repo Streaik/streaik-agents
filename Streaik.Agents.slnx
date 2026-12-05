@@ -6,6 +6,7 @@
   <Folder Name="/Samples/">
     <Project Path="samples/Streaik.Agents.HeaderAuth/Streaik.Agents.HeaderAuth.csproj" />
     <Project Path="samples/Streaik.Agents.AzureAuth/Streaik.Agents.AzureAuth.csproj" />
+    <Project Path="samples/Streaik.Agents.Windows/Streaik.Agents.Windows.csproj" />
   </Folder>
   <Folder Name="/Tests/">
     <Project Path="tests/Streaik.Agents.Tests/Streaik.Agents.Tests.csproj" />

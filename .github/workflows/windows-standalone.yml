@@ -1,0 +1,116 @@
+name: Agents standalone Windows
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  WINDOWS_ZIP: streaik-agents-windows-x64.zip
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: streaik-agents
+
+      # Match the sibling project-reference layout in agents-deploy.yml.
+      - uses: actions/checkout@v4
+        with:
+          repository: Streaik/streaik-responses
+          path: streaik-responses
+      - uses: actions/checkout@v4
+        with:
+          repository: Streaik/streaik-vercel
+          path: streaik-vercel
+      - uses: actions/checkout@v4
+        with:
+          repository: Streaik/streaik-chat-completions
+          path: streaik-chat-completions
+      - uses: actions/checkout@v4
+        with:
+          repository: Streaik/streaik-messages
+          path: streaik-messages
+      - uses: actions/checkout@v4
+        with:
+          repository: Streaik/streaik-tools
+          path: streaik-tools
+      - uses: actions/checkout@v4
+        with:
+          repository: Streaik/streaik-mcp-servers
+          path: streaik-mcp-servers
+      - uses: actions/checkout@v4
+        with:
+          repository: Streaik/streaik-telemetry
+          path: streaik-telemetry
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '11.0.x'
+
+      - name: Run agents tests
+        working-directory: streaik-agents
+        run: dotnet test tests/Streaik.Agents.Tests/Streaik.Agents.Tests.csproj -c Release
+
+      - name: Publish, smoke-test, and package the executable
+        working-directory: streaik-agents
+        shell: pwsh
+        run: |
+          $sample = 'samples/Streaik.Agents.Windows'
+          dotnet publish "$sample/Streaik.Agents.Windows.csproj" -c Release -p:PublishProfile=Standalone -o artifacts/windows
+          if ($LASTEXITCODE -ne 0) { throw 'Standalone agents publish failed.' }
+          $executable = 'artifacts/windows/Streaik.Agents.Windows.exe'
+          & "$sample/Test-Standalone.ps1" -Executable $executable
+          Compress-Archive -LiteralPath $executable -DestinationPath "artifacts/$env:WINDOWS_ZIP"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: agents-standalone-windows-x64
+          path: streaik-agents/artifacts/${{ env.WINDOWS_ZIP }}
+          if-no-files-found: error
+
+  release:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: build
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    concurrency:
+      group: windows-standalone-release
+      cancel-in-progress: false
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: agents-standalone-windows-x64
+
+      - name: Refresh rolling Windows release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          $head = gh api "repos/$env:GH_REPO/git/ref/heads/main" --jq '.object.sha'
+          if ($LASTEXITCODE -ne 0) { throw 'Could not read main HEAD.' }
+          if ($head -ne $env:GITHUB_SHA) {
+            Write-Host 'Skipping a superseded main build.'
+            exit 0
+          }
+
+          gh release view latest 2>$null | Out-Null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload latest $env:WINDOWS_ZIP --clobber
+          } else {
+            gh release create latest $env:WINDOWS_ZIP --target $env:GITHUB_SHA --latest `
+              --title 'Latest Windows agents build' --notes 'Rolling standalone Windows x64 agents build from main.'
+          }
+          if ($LASTEXITCODE -ne 0) { throw 'Could not publish the Windows release asset.' }
+
+          gh api --method PATCH "repos/$env:GH_REPO/git/refs/tags/latest" -f "sha=$env:GITHUB_SHA" -F force=true | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw 'Could not move the rolling latest tag.' }
