@@ -168,7 +168,7 @@ public static class AgentEndpoints
 
             var primary = targets[0];
             var model = participants.Count == 1 ? primary.Definition.Name! : input.Workflow.Type;
-            if (standard) protocolOutput = new(context.Response, protocol, model, ct, accounting, clock, input.IncludeUsage);
+            if (standard) protocolOutput = new(context.Response, protocol, model, ct, accounting, clock, started, input.IncludeUsage);
             else output = new(context.Response, model, ui, ct, accounting, clock, started, input.Browser?.Signer);
             if (!input.Stream && participants.Count == 1 && exchange is null)
             {

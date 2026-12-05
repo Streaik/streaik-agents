@@ -5,17 +5,19 @@ using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.AI;
 using Streaik.ChatCompletions.Models;
 using Streaik.Messages;
+using Streaik.Responses;
 
 namespace Streaik.Agents.AspNetCore;
 
 internal sealed class AgentProtocolOutput(HttpResponse response, AgentEndpointProtocol protocol, string model,
-    CancellationToken ct, AgentRunAccounting accounting, TimeProvider clock, bool includeUsage)
+    CancellationToken ct, AgentRunAccounting accounting, TimeProvider clock, long? started, bool includeUsage)
 {
     private static readonly JsonElement Null = JsonSerializer.SerializeToElement<string?>(null);
     private static readonly JsonElement EmptyObject = JsonSerializer.SerializeToElement(new { });
     private static readonly JsonSerializerOptions OmitNull = new() { DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull };
     private readonly string _id = (protocol == AgentEndpointProtocol.ChatCompletions ? "chatcmpl-" : "msg_") + Guid.NewGuid().ToString("N");
     private readonly long _created = clock.GetUtcNow().ToUnixTimeSeconds();
+    private readonly AgentGatewayMetadata _gateway = new(clock, started);
     private bool IsChat => protocol == AgentEndpointProtocol.ChatCompletions;
     private int _blockIndex;
     private int _toolIndex;
@@ -28,10 +30,12 @@ internal sealed class AgentProtocolOutput(HttpResponse response, AgentEndpointPr
 
     public Task WriteResultAsync(string text, FunctionCallContent[] calls, ChatFinishReason? finish = null, string? continuation = null)
     {
+        var (usage, cost) = accounting.Snapshot();
+        var metadata = GatewayMetadata(usage, cost);
         if (IsChat)
             return response.WriteAsJsonAsync(new ChatCompletion
             {
-                Id = _id, Created = _created, Model = model, Usage = ChatUsage(),
+                Id = _id, Created = _created, Model = model, Usage = ChatUsage(usage), MetadataExtensions = metadata,
                 AdditionalProperties = Continuation(continuation),
                 Choices = [new() { FinishReason = Finish(finish, calls.Length > 0), Message = new()
                 {
@@ -42,12 +46,12 @@ internal sealed class AgentProtocolOutput(HttpResponse response, AgentEndpointPr
                 } }]
             }, ct);
 
-        var message = Message(MessagesUsage());
+        var message = Message(MessagesUsage(usage));
+        message.Metadata = metadata;
         if (text.Length > 0) message.Content.Add(new() { Type = "text", Text = text });
         message.Content.AddRange(calls.Select(call => ToolUse(call, Arguments(call))));
         message.StopReason = Finish(finish, calls.Length > 0);
-        message.AdditionalProperties = Continuation(continuation) ?? new();
-        message.AdditionalProperties["stop_sequence"] = Null;
+        message.AdditionalProperties = Continuation(continuation);
         return response.WriteAsJsonAsync(message, MessagesJson.Default, ct);
     }
 
@@ -57,7 +61,6 @@ internal sealed class AgentProtocolOutput(HttpResponse response, AgentEndpointPr
         response.Headers.CacheControl = "no-cache";
         if (IsChat) return ChunkAsync(new() { Role = "assistant" });
         var start = Message(new() { InputTokens = 0, OutputTokens = 0 });
-        start.AdditionalProperties = new() { ["stop_reason"] = Null, ["stop_sequence"] = Null };
         return EventAsync(new() { Type = "message_start", Message = start });
     }
 
@@ -68,7 +71,11 @@ internal sealed class AgentProtocolOutput(HttpResponse response, AgentEndpointPr
         {
             if (content is TextContent { Text.Length: > 0 } text)
             {
-                if (IsChat) await ChunkAsync(new() { Content = text.Text });
+                if (IsChat)
+                {
+                    _gateway.ObserveDelta();
+                    await ChunkAsync(new() { Content = text.Text });
+                }
                 else
                 {
                     if (!_textBlockOpen)
@@ -76,20 +83,26 @@ internal sealed class AgentProtocolOutput(HttpResponse response, AgentEndpointPr
                         await EventAsync(new() { Type = "content_block_start", Index = _blockIndex, ContentBlock = new() { Type = "text", Text = "" } });
                         _textBlockOpen = true;
                     }
+                    _gateway.ObserveDelta();
                     await EventAsync(new() { Type = "content_block_delta", Index = _blockIndex, Delta = new() { Type = "text_delta", Text = text.Text } });
                 }
             }
             else if (content is FunctionCallContent call)
             {
                 var arguments = Arguments(call).GetRawText();
-                if (IsChat) await ChunkAsync(new() { ToolCalls = [new ChatCompletionToolCallChunk
+                if (IsChat)
                 {
-                    Index = _toolIndex, Id = call.CallId, Type = "function", Function = new() { Name = call.Name, Arguments = arguments }
-                }] });
+                    _gateway.ObserveDelta();
+                    await ChunkAsync(new() { ToolCalls = [new ChatCompletionToolCallChunk
+                    {
+                        Index = _toolIndex, Id = call.CallId, Type = "function", Function = new() { Name = call.Name, Arguments = arguments }
+                    }] });
+                }
                 else
                 {
                     await CloseTextAsync();
                     await EventAsync(new() { Type = "content_block_start", Index = _blockIndex, ContentBlock = ToolUse(call, EmptyObject) });
+                    _gateway.ObserveDelta();
                     await EventAsync(new() { Type = "content_block_delta", Index = _blockIndex, Delta = new() { Type = "input_json_delta", PartialJson = arguments } });
                     await EventAsync(new() { Type = "content_block_stop", Index = _blockIndex++ });
                 }
@@ -100,21 +113,23 @@ internal sealed class AgentProtocolOutput(HttpResponse response, AgentEndpointPr
 
     public async Task CompleteAsync(string? continuation = null)
     {
+        var (usage, cost) = accounting.Snapshot();
+        var metadata = GatewayMetadata(usage, cost);
         var finish = Finish(_finishReason, _toolIndex > 0);
         if (IsChat)
         {
-            await ChunkAsync(new(), finish, continuation);
-            if (includeUsage) await WriteChunkAsync([], ChatUsage());
+            await ChunkAsync(new(), finish, continuation, includeUsage ? null : metadata);
+            if (includeUsage) await WriteChunkAsync([], ChatUsage(usage), metadata: metadata);
             await FrameAsync("[DONE]");
         }
         else
         {
             await CloseTextAsync();
-            await EventAsync(new() { Type = "message_delta", Usage = MessagesUsage(), AdditionalProperties = Continuation(continuation), Delta = new()
+            await EventAsync(new() { Type = "message_delta", Usage = MessagesUsage(usage), AdditionalProperties = Continuation(continuation), Delta = new()
             {
                 StopReason = finish, AdditionalProperties = new() { ["stop_sequence"] = Null }
             } });
-            await EventAsync(new() { Type = "message_stop" });
+            await EventAsync(new() { Type = "message_stop", Metadata = metadata });
         }
     }
 
@@ -151,15 +166,14 @@ internal sealed class AgentProtocolOutput(HttpResponse response, AgentEndpointPr
 
     private MessagesResponse Message(MessagesUsage usage) => new() { Type = "message", Id = _id, Role = "assistant", Model = model, Usage = usage };
 
-    private MessagesUsage MessagesUsage()
-    {
-        var (usage, _) = accounting.Snapshot();
-        return new() { InputTokens = usage?.InputTokens ?? 0, OutputTokens = usage?.OutputTokens ?? 0 };
-    }
+    private Dictionary<string, JsonElement>? GatewayMetadata(ResponseUsage? usage, decimal? cost) =>
+        _gateway.Snapshot(usage?.OutputTokens, cost) is { } gateway ? new() { ["gateway"] = gateway } : null;
 
-    private ChatCompletionUsage? ChatUsage()
+    private static MessagesUsage MessagesUsage(ResponseUsage? usage) =>
+        new() { InputTokens = usage?.InputTokens ?? 0, OutputTokens = usage?.OutputTokens ?? 0 };
+
+    private static ChatCompletionUsage? ChatUsage(ResponseUsage? usage)
     {
-        var (usage, _) = accounting.Snapshot();
         if (usage is null) return null;
         var input = usage.InputTokens ?? 0;
         var output = usage.OutputTokens ?? 0;
@@ -181,12 +195,20 @@ internal sealed class AgentProtocolOutput(HttpResponse response, AgentEndpointPr
     private static Dictionary<string, JsonElement>? Continuation(string? token) => token is null ? null
         : new() { [AgentProtocolInput.ContinuationField] = JsonSerializer.SerializeToElement(token) };
 
-    private Task ChunkAsync(ChatCompletionDelta delta, string? finish = null, string? continuation = null) => WriteChunkAsync([new()
-        { Delta = delta, FinishReason = finish, AdditionalProperties = finish is null ? new() { ["finish_reason"] = Null } : null }], continuation: continuation);
+    private Task ChunkAsync(ChatCompletionDelta delta, string? finish = null, string? continuation = null,
+        Dictionary<string, JsonElement>? metadata = null) => WriteChunkAsync([new()
+        { Delta = delta, FinishReason = finish, AdditionalProperties = finish is null ? new() { ["finish_reason"] = Null } : null }],
+        continuation: continuation, metadata: metadata);
 
-    private Task WriteChunkAsync(ChatCompletionStreamChoice[] choices, ChatCompletionUsage? usage = null, string? continuation = null) => FrameAsync(JsonSerializer.Serialize(
-        new ChatCompletionUpdate { Id = _id, Created = _created, Model = model, Choices = choices, Usage = usage,
-            AdditionalProperties = Continuation(continuation) }, includeUsage ? JsonSerializerOptions.Default : OmitNull));
+    private Task WriteChunkAsync(ChatCompletionStreamChoice[] choices, ChatCompletionUsage? usage = null, string? continuation = null,
+        Dictionary<string, JsonElement>? metadata = null)
+    {
+        var extra = Continuation(continuation);
+        if (metadata is not null) (extra ??= new())["metadata"] = JsonSerializer.SerializeToElement(metadata);
+        return FrameAsync(JsonSerializer.Serialize(
+            new ChatCompletionUpdate { Id = _id, Created = _created, Model = model, Choices = choices, Usage = usage, AdditionalProperties = extra },
+            includeUsage ? JsonSerializerOptions.Default : OmitNull));
+    }
 
     private Task EventAsync(MessageStreamPart part) => FrameAsync(JsonSerializer.Serialize(part, MessagesJson.Default), part.Type);
 

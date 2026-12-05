@@ -19,8 +19,7 @@ internal sealed class AgentOutput(HttpResponse response, string name, bool ui, C
     private readonly string _messageId = $"msg_{Guid.NewGuid():N}";
     private readonly long _created = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
     private readonly StringBuilder _text = new();
-    private long? _firstDelta;
-    private long _lastDelta;
+    private readonly AgentGatewayMetadata _gateway = new(clock, started);
     private readonly HashSet<string> _browserCalls = new(StringComparer.Ordinal);
     private readonly HashSet<string> _functionCalls = new(StringComparer.Ordinal);
     private readonly List<ResponseInputItem> _nativeItems = [];
@@ -46,7 +45,7 @@ internal sealed class AgentOutput(HttpResponse response, string name, bool ui, C
                 Content = new ResponseMessageContent([new OutputTextPart(text)])
             } }), .. (nativeItems ?? _nativeItems)],
             Usage = usage,
-            Metadata = status == "completed" && GatewayMetadata(usage, cost) is { } gateway ? new() { ["gateway"] = gateway } : null
+            Metadata = status == "completed" && _gateway.Snapshot(usage?.OutputTokens, cost) is { } gateway ? new() { ["gateway"] = gateway } : null
         };
     }
 
@@ -103,8 +102,7 @@ internal sealed class AgentOutput(HttpResponse response, string name, bool ui, C
             if (part is not TextContent { Text.Length: > 0 } text) continue;
             if (_text.Length == 0) await StartTextAsync();
             _text.Append(text.Text);
-            _lastDelta = clock.GetTimestamp();
-            _firstDelta ??= _lastDelta;
+            _gateway.ObserveDelta();
             if (ui) await EventAsync(new TextDeltaUIMessageStreamPart { Id = _messageId, Delta = text.Text });
             else await EventAsync(new ResponseOutputTextDelta { ItemId = _messageId, SequenceNumber = _sequence++, Delta = text.Text });
         }
@@ -129,7 +127,7 @@ internal sealed class AgentOutput(HttpResponse response, string name, bool ui, C
                 {
                     Model = name, Timestamp = DateTimeOffset.UtcNow,
                     Usage = new() { PromptTokens = usage?.InputTokens, CompletionTokens = usage?.OutputTokens, TotalTokens = usage?.TotalTokens },
-                    ProviderMetadata = GatewayMetadata(usage, cost) is { } gateway ? new() { ["gateway"] = gateway } : null
+                    ProviderMetadata = _gateway.Snapshot(usage?.OutputTokens, cost) is { } gateway ? new() { ["gateway"] = gateway } : null
                 }
             });
         }
@@ -178,20 +176,6 @@ internal sealed class AgentOutput(HttpResponse response, string name, bool ui, C
     };
 
     private static ResponseStreamContentPart TextPart(string text) => new() { Type = "output_text", Text = text, Annotations = [] };
-
-    private JsonElement? GatewayMetadata(ResponseUsage? usage, decimal? cost)
-    {
-        var gateway = new Dictionary<string, object>();
-        if (cost is { } amount) gateway["cost"] = amount;
-        // Match the gateway: first outgoing content delta, then output tokens over the first-to-last delta interval.
-        if (started is { } start && _firstDelta is { } first)
-        {
-            gateway["ttft"] = clock.GetElapsedTime(start, first).TotalSeconds;
-            var duration = clock.GetElapsedTime(first, _lastDelta).TotalSeconds;
-            if (usage?.OutputTokens is { } tokens && duration > 0) gateway["tps"] = tokens / duration;
-        }
-        return gateway.Count == 0 ? null : JsonSerializer.SerializeToElement(gateway);
-    }
 
     private Task EventAsync<T>(T part)
     {
