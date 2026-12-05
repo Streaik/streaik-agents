@@ -108,7 +108,7 @@ jobs:
             gh release upload latest $env:WINDOWS_ZIP --clobber
           } else {
             gh release create latest $env:WINDOWS_ZIP --target $env:GITHUB_SHA --latest `
-              --title 'Latest Windows agents build' --notes 'Rolling standalone Windows x64 agents build from main.'
+              --title 'Windows latest' --notes 'Rolling standalone Windows x64 agents build from main.'
           }
           if ($LASTEXITCODE -ne 0) { throw 'Could not publish the Windows release asset.' }
 
