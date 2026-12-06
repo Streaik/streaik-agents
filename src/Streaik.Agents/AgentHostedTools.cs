@@ -121,9 +121,9 @@ public sealed partial class AgentRuntime
     private async Task<HostedToolTurn?> OpenToolsAsync(AgentRunTarget target, CancellationToken ct)
     {
         if (target.Tools.Client.Length == 0) return null;
-        try { return await HostedToolTurn.CreateAsync(target.Tools.Client, ToolCaller.Direct, new(hostedAccess?.AuthorizeMcp,
+        try { return await HostedToolFailure.RunAsync(() => HostedToolTurn.CreateAsync(target.Tools.Client, ToolCaller.Direct, new(hostedAccess?.AuthorizeMcp,
             hostedAccess?.ResolveSkill ?? target.ResolveSkill, hostedAccess?.CreateMcpHandler), ct,
-            defaultSearchModel: target.Model.Id, resolveSearchModel: (model, token) => ResolveHostedSearchAsync(target, model, token)); }
+            defaultSearchModel: target.Model.Id, resolveSearchModel: (model, token) => ResolveHostedSearchAsync(target, model, token)), ct); }
         catch (UnauthorizedAccessException) { throw new AgentRequestException("This agent is not authorized to use the configured MCP tools.", "agent_tool_not_authorized"); }
         catch (Exception error) when (error is InvalidDataException or JsonException)
         { throw new AgentRequestException("The agent tools include an invalid skill bundle or hosted configuration.", "invalid_agent_skill"); }

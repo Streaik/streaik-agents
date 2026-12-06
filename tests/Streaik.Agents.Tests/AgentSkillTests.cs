@@ -93,6 +93,51 @@ public sealed class AgentSkillTests
     }
 
     [Theory]
+    [InlineData("v1/responses", false)]
+    [InlineData("v1/responses", true)]
+    [InlineData("v1/messages", false)]
+    [InlineData("v1/chat/completions", false)]
+    public async Task Local_skill_results_keep_binary_out_of_model_requests_and_show_reported_errors(string transport, bool missing)
+    {
+        await using var host = await TestAgentHost.StartAsync();
+        const string callId = "call_resource";
+        var path = missing ? "references/missing.png" : "references/chart.png";
+        var args = JsonSerializer.Serialize(new { skill_id = "planning", path });
+        var rounds = 0;
+        host.Gateway.Respond = call => transport == "v1/responses"
+            ? ++rounds == 1 ? GatewayFixture.Complete(call,
+                [new { type = "function_call", name = SkillToolSet.ReadSkillResource, call_id = callId, arguments = args }])
+                : GatewayFixture.Text(call, "Skill finished")
+            : ++rounds == 1 ? GatewayFixture.Native(call, tool: SkillToolSet.ReadSkillResource, id: callId, arguments: args)
+                : GatewayFixture.Native(call, "Skill finished");
+        using var request = TestAgentHost.Post(Chat, new
+        {
+            agent = new { name = "SkillAgent", transport, model = new { id = "openai/test" }, tools = new[]
+                { new { type = "skills", skills = new[] { Inline(Bundle("planning", "Plan.", InlineInstructions, "references/chart.png")) } } } },
+            messages = new[] { new { id = "u", role = "user", parts = new[] { new { type = "text", text = "Look at the chart." } } } }
+        }, "answer-key");
+        using var response = await host.Client.SendAsync(request);
+        var wire = await response.Content.ReadAsStringAsync();
+        Assert.True(response.IsSuccessStatusCode, wire);
+        var upstream = host.Gateway.Calls.ToArray();
+        Assert.Equal(2, upstream.Length);
+        var model = upstream[1].Body.GetRawText();
+        var diagnostic = missing ? "The requested resource is not in this skill bundle." : "Embedded payload omitted.";
+        Assert.Contains(diagnostic, model);
+        if (!missing) Assert.Contains("references/chart.png", model);
+        Assert.DoesNotContain("base64", model);
+        Assert.Collection(ToolFrames(wire),
+            call => AssertActivity(call, "tool-input-available", callId),
+            output =>
+            {
+                AssertActivity(output, missing ? "tool-output-error" : "tool-output-available", callId);
+                if (missing) Assert.Equal(diagnostic, output.GetProperty("errorText").GetString());
+                else Assert.Equal("base64", output.GetProperty("output").GetProperty("structuredContent")
+                    .GetProperty("skillResource").GetProperty("encoding").GetString());
+            });
+    }
+
+    [Theory]
     [InlineData(false)]
     [InlineData(true)]
     public async Task Responses_replays_encrypted_reasoning_for_agent_local_tool_rounds(bool stream)
@@ -344,8 +389,9 @@ public sealed class AgentSkillTests
         var text = ReadOutput(calls[4], 3).GetProperty("structuredContent").GetProperty("skillResource");
         Assert.Equal(ResourceText, text.GetProperty("text").GetString());
         var binary = ReadOutput(calls[5], 4).GetProperty("structuredContent").GetProperty("skillResource");
-        Assert.Equal("base64", binary.GetProperty("encoding").GetString());
-        Assert.Equal("AP8=", binary.GetProperty("data").GetString());
+        Assert.Equal("Embedded payload omitted.", binary.GetProperty("payloadNotice").GetString());
+        Assert.False(binary.TryGetProperty("data", out _));
+        Assert.False(binary.TryGetProperty("encoding", out _));
     }
 
     [Fact]

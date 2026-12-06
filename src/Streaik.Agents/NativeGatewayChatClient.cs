@@ -214,7 +214,7 @@ internal sealed class NativeGatewayChatClient(NativeGatewayProtocol protocol, Ht
         assistant.Add(call);
         if (result.Replay is { } replay) assistant.Add(replay);
         history.Add(new(ChatRole.Assistant, assistant));
-        history.Add(new(ChatRole.Tool, [new FunctionResultContent(call.CallId, completed.Output)]));
+        history.Add(new(ChatRole.Tool, [new FunctionResultContent(call.CallId, HostedToolOutput.Text(completed.Output))]));
         return null;
     }
 
@@ -318,7 +318,7 @@ internal sealed class NativeGatewayChatClient(NativeGatewayProtocol protocol, Ht
             RequireLocal(call);
             var name = HostedToolTurn.McpFunctionName("", call.Server, call.Name);
             history.Add(new(ChatRole.Assistant, [new FunctionCallContent(call.CallId, name, input.Deserialize<Dictionary<string, object?>>()!)]));
-            history.Add(new(ChatRole.Tool, [new FunctionResultContent(call.CallId, output)]));
+            history.Add(new(ChatRole.Tool, [new FunctionResultContent(call.CallId, HostedToolOutput.Text(output))]));
         }
     }
 

@@ -259,7 +259,7 @@ public static class AgentEndpoints
         catch (Exception) when (ct.IsCancellationRequested) { }
         catch (Exception error)
         {
-            // Only carry diagnostics that have been parsed and sanitized at the gateway boundary.
+            // Only carry diagnostics from the gateway boundary or intentionally public host errors.
             var upstream = FindUpstreamFailure(error);
             var (status, code, fallback) = (upstream ?? error) switch
             {
@@ -272,6 +272,7 @@ public static class AgentEndpoints
                 AgentGatewayHttpException { StatusCode: { } statusCode } when (int)statusCode is >= 400 and <= 599 =>
                     ((int)statusCode, "upstream_error", "The gateway rejected the agent request."),
                 AgentRequestException invalid => (400, invalid.Code, invalid.Message),
+                HostedToolFailure failure => (failure.Status, failure.Code, failure.Message),
                 OperationCanceledException => (504, "upstream_timeout", "The gateway did not respond in time."),
                 _ => (502, "upstream_error", "The gateway could not complete the agent run.")
             };
@@ -307,7 +308,7 @@ public static class AgentEndpoints
 
     private static Exception? FindUpstreamFailure(Exception error, int depth = 0) => error switch
     {
-        ResponsesHttpException or AgentGatewayHttpException or AgentUpstreamStreamException or AgentRequestException => error,
+        ResponsesHttpException or AgentGatewayHttpException or AgentUpstreamStreamException or AgentRequestException or HostedToolFailure => error,
         AggregateException { InnerExceptions.Count: 1 } aggregate when depth < 8 => FindUpstreamFailure(aggregate.InnerExceptions[0], depth + 1),
         not AggregateException when depth < 8 && error.InnerException is { } inner => FindUpstreamFailure(inner, depth + 1),
         _ => null

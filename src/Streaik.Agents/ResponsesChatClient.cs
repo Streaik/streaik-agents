@@ -191,7 +191,7 @@ internal sealed class ResponsesChatClient(HttpClient gateway, string agentId, Ag
         if (GetText(result) is { Length: > 0 } text)
             input.Add(new ResponseInputMessage { Role = ResponseRole.Assistant, Content = new ResponseMessageContent([new OutputTextPart(text)]) });
         input.Add(new ResponseFunctionCallItem { CallId = call.CallId, Name = call.Name, Arguments = call.Arguments });
-        input.Add(new ResponseFunctionCallOutputItem { CallId = call.CallId, Output = completed.Output.GetRawText() });
+        input.Add(new ResponseFunctionCallOutputItem { CallId = call.CallId, Output = HostedToolOutput.Text(completed.Output) });
         if (input.RemoveAll(item => item is ResponseMcpApprovalResponseItem) > 0)
             input.AddRange(result.OutputItems.OfType<ResponseMcpCallItem>());
         return null;
@@ -336,7 +336,7 @@ internal sealed class ResponsesChatClient(HttpClient gateway, string agentId, Ag
     private static void AddLocal(List<ResponseInputItem> items, AgentExecutionApproval.Call call, JsonElement input, JsonElement output)
     {
         items.Add(new ResponseFunctionCallItem { CallId = call.CallId, Name = HostedToolTurn.McpFunctionName("", call.Server, call.Name), Arguments = input.GetRawText() });
-        items.Add(new ResponseFunctionCallOutputItem { CallId = call.CallId, Output = output.ValueKind == JsonValueKind.String ? output.GetString()! : output.GetRawText() });
+        items.Add(new ResponseFunctionCallOutputItem { CallId = call.CallId, Output = HostedToolOutput.Text(output) });
     }
 
     private static ChatOptions? RoundOptions(ChatOptions? options, int round)

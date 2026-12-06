@@ -1,7 +1,7 @@
 {
     "name": "OpenAIAgent",
     "description": "Has access to all OpenAI capabilities.",
-    "instructions": "You are OpenAIAgent. If a container is present, outputs from image generation calls are automatically uploaded to the container.",
+    "instructions": "You are OpenAIAgent.",
     "owned_by": "Provider",
     "transport": "/v1/responses",
     "models": [
