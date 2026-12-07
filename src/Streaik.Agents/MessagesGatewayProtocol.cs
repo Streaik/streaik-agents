@@ -54,7 +54,7 @@ internal sealed class MessagesGatewayProtocol(bool anthropic) : NativeGatewayPro
         }
         if (messages.Count == 0) throw new AgentRequestException("The Messages transport needs at least one user or assistant message.");
         var localTools = input.Tools.Concat(input.GatewayTools).Select(tool => new MessageToolDefinition
-            { Name = tool.Name, Description = tool.Description, InputSchema = tool.Schema }).ToList();
+            { Name = tool.Name, Description = tool.Description, InputSchema = tool.Schema, DeferLoading = tool.DeferLoading }).ToList();
         if (input.ToolMode is NoneChatToolMode)
             fields.Remove("container"); // Skills can require code execution, which is disabled in this mode.
         if (fields.Remove("tools", out var configured) && input.ToolMode is not NoneChatToolMode)

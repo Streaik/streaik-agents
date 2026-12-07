@@ -16,7 +16,7 @@ internal sealed class AgentGatewayHttpException(HttpStatusCode status, string? d
     public string? Diagnostic { get; } = diagnostic;
 }
 
-internal sealed record NativeFunction(string Name, string? Description, JsonElement Schema);
+internal sealed record NativeFunction(string Name, string? Description, JsonElement Schema, bool? DeferLoading = null);
 internal sealed record NativeCall(string? Id, string? Name, string? Arguments);
 internal sealed record NativeRequest(AgentModel Model, List<ChatMessage> History, string? Instructions, ChatOptions? Options,
     IReadOnlyList<NativeFunction> Tools, IReadOnlyList<NativeFunction> GatewayTools, ChatToolMode? ToolMode, bool? Parallel, bool Stream);

@@ -150,7 +150,7 @@ internal sealed class NativeGatewayChatClient(NativeGatewayProtocol protocol, Ht
             tools.AddRange((effective.Tools ?? []).OfType<AIFunctionDeclaration>().Select(tool => new NativeFunction(tool.Name, tool.Description, tool.JsonSchema)));
             if (hosted is not null)
             {
-                tools.AddRange(hosted.Functions().Select(tool => new NativeFunction(tool.Name, tool.Description, tool.InputSchema)));
+                tools.AddRange(hosted.Functions().Select(tool => new NativeFunction(tool.Name, tool.Description, tool.InputSchema, tool.DeferLoading)));
                 if (hosted.Instructions is { } catalog)
                     instructions = string.IsNullOrWhiteSpace(instructions) ? catalog : $"{instructions}\n\n{catalog}";
             }

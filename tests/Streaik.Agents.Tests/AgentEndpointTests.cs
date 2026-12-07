@@ -71,6 +71,31 @@ public sealed class AgentEndpointTests
         Assert.DoesNotContain("mcp_approval_response", host.Gateway.Calls.Last().Body.GetProperty("input").GetRawText());
     }
 
+    [Fact]
+    public async Task Agent_hosted_MCP_preserves_deferred_declarations_and_explicit_provider_search()
+    {
+        await using var host = await TestAgentHost.StartAsync(azure: true, mcp: new HostedToolAccess(
+            (_, _, _, _) => ValueTask.FromResult<McpEndpointAccess?>(new() { AllowUnreviewedResults = true, ToolNames = new HashSet<string> { "lookup" } }),
+            CreateMcpHandler: _ => new InventoryMcp(() => throw new InvalidOperationException("Discovery must not execute the tool."))));
+        host.Gateway.Respond = call => GatewayFixture.Text(call, "done");
+        var request = JsonNode.Parse("""
+            {"id":"agent-native-search","agent":{"name":"Inventory","model":{"id":"openai/test",
+              "providerMetadata":{"tools":[{"type":"tool_search","execution":"server"}]}},"tools":[
+              {"type":"mcp","server_label":"inventory","server_url":"https://inventory.example.test/mcp","defer_loading":true,"allowed_tools":["lookup"]}]},
+             "messages":[{"id":"u","role":"user","parts":[{"type":"text","text":"look up"}]}]}
+            """)!;
+        using var response = await host.Client.SendAsync(TestAgentHost.Post(Chat, request, TestAgentHost.Token("alice")));
+        var wire = await response.Content.ReadAsStringAsync();
+        Assert.True(response.IsSuccessStatusCode, wire);
+        Assert.Contains("done", wire);
+        var tools = Assert.Single(host.Gateway.Calls).Body.GetProperty("tools").EnumerateArray().ToArray();
+        var search = Assert.Single(tools, tool => tool.GetProperty("type").ValueEquals("tool_search"));
+        Assert.Equal("server", search.GetProperty("execution").GetString());
+        var declaration = Assert.Single(tools, tool => tool.GetProperty("type").ValueEquals("function"));
+        Assert.StartsWith("mcp_lookup_", declaration.GetProperty("name").GetString());
+        Assert.True(declaration.GetProperty("defer_loading").GetBoolean());
+    }
+
     [Theory]
     [InlineData(null, true, false)]
     [InlineData(null, true, true)]

@@ -190,7 +190,8 @@ internal sealed class ResponsesChatClient(HttpClient gateway, string agentId, Ag
             .Select(item => new ResponseReasoningItem { Id = item.Id, EncryptedContent = item.EncryptedContent }));
         if (GetText(result) is { Length: > 0 } text)
             input.Add(new ResponseInputMessage { Role = ResponseRole.Assistant, Content = new ResponseMessageContent([new OutputTextPart(text)]) });
-        input.Add(new ResponseFunctionCallItem { CallId = call.CallId, Name = call.Name, Arguments = call.Arguments });
+        input.AddRange(result.OutputItems.Where(item => item is ResponseToolSearchCallItem or ResponseToolSearchOutputItem
+            || item is ResponseFunctionCallItem function && function.CallId == call.CallId));
         input.Add(new ResponseFunctionCallOutputItem { CallId = call.CallId, Output = HostedToolOutput.Text(completed.Output) });
         if (input.RemoveAll(item => item is ResponseMcpApprovalResponseItem) > 0)
             input.AddRange(result.OutputItems.OfType<ResponseMcpCallItem>());
@@ -357,7 +358,9 @@ internal sealed class ResponsesChatClient(HttpClient gateway, string agentId, Ag
             {
                 if (options?.Tools?.OfType<AIFunctionDeclaration>().Any(f => f.Name == tool.Name) == true)
                     throw new AgentRequestException("A function name collides with an agent-hosted tool.", "invalid_agent_tool");
-                (tools ??= []).Add(FunctionTool(tool.Name, tool.Description, tool.InputSchema));
+                var declaration = FunctionTool(tool.Name, tool.Description, tool.InputSchema);
+                if (tool.DeferLoading is { } deferred) declaration.Extra!["defer_loading"] = JsonSerializer.SerializeToElement(deferred);
+                (tools ??= []).Add(declaration);
             }
         }
         if (enableTools && gatewayTools is { Length: > 0 })

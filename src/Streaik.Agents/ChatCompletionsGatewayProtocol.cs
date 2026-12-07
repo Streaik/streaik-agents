@@ -59,7 +59,8 @@ internal sealed class ChatCompletionsGatewayProtocol : NativeGatewayProtocol
         }
 
         var tools = input.Tools.Concat(input.GatewayTools).Select(tool => new ChatCompletionTool
-            { Function = new() { Name = tool.Name, Description = tool.Description, Parameters = tool.Schema, Strict = false } }).ToArray();
+            { Function = new() { Name = tool.Name, Description = tool.Description, Parameters = tool.Schema, Strict = false,
+                AdditionalProperties = tool.DeferLoading is { } deferred ? new() { ["defer_loading"] = JsonSerializer.SerializeToElement(deferred) } : null } }).ToArray();
         if (fields.Remove("tools", out var configured) && input.ToolMode is not (NoneChatToolMode or RequiredChatToolMode { RequiredFunctionName: not null }))
             MergeHostedTools(fields, configured, tools);
 
