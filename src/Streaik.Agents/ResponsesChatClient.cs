@@ -185,13 +185,17 @@ internal sealed class ResponsesChatClient(HttpClient gateway, string agentId, Ag
             return await execution.IssueAsync(model.Id, new("local", approval.ServerLabel, approval.ToolName, approval.CallId), approval.Input, ct);
         if (outcome is not McpCallOutcome.Completed completed)
             throw new AgentRequestException("This MCP call requires approval before execution and was not dispatched.", "mcp_approval_required");
-        // Stateless Responses can replay reasoning only when the provider returned its encrypted payload.
-        input.AddRange(result.OutputItems.OfType<ResponseReasoningItem>().Where(item => !string.IsNullOrWhiteSpace(item.EncryptedContent))
-            .Select(item => new ResponseReasoningItem { Id = item.Id, EncryptedContent = item.EncryptedContent }));
-        if (GetText(result) is { Length: > 0 } text)
+        // Replay the native assistant segment in provider order, not grouped by item type.
+        // Approval-bound MCP items are handled by Continuation.Complete and are not copied here.
+        var openAI = AgentRuntime.GetProvider(model) == "openai";
+        var items = result.OutputItems.ToArray();
+        if (!items.OfType<ResponseInputMessage>().Any(message => message.Role == ResponseRole.Assistant) && GetText(result) is { Length: > 0 } text)
             input.Add(new ResponseInputMessage { Role = ResponseRole.Assistant, Content = new ResponseMessageContent([new OutputTextPart(text)]) });
-        input.AddRange(result.OutputItems.Where(item => item is ResponseToolSearchCallItem or ResponseToolSearchOutputItem
-            || item is ResponseFunctionCallItem function && function.CallId == call.CallId));
+        input.AddRange(items.Where(item => item is ResponseInputMessage { Role: ResponseRole.Assistant }
+                or ResponseReasoningItem { EncryptedContent.Length: > 0 } or ResponseToolSearchCallItem or ResponseToolSearchOutputItem
+            || openAI && item is (ResponseMcpListToolsItem { ServerLabel: not "streaik" }
+                or ResponseMcpCallItem { ApprovalRequestId: null, ServerLabel: not "streaik" })
+            || ReferenceEquals(item, call) || item is ResponseFunctionCallItem function && function.CallId == call.CallId));
         input.Add(new ResponseFunctionCallOutputItem { CallId = call.CallId, Output = HostedToolOutput.Text(completed.Output) });
         if (input.RemoveAll(item => item is ResponseMcpApprovalResponseItem) > 0)
             input.AddRange(result.OutputItems.OfType<ResponseMcpCallItem>());
