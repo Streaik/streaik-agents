@@ -99,6 +99,9 @@ internal static class AzureAgentAuth
         if (app.Services.GetRequiredService<IServiceProviderIsService>().IsService(typeof(BlobAgentSource)))
             agents.MapBlobAgentManagement();
         app.MapStreaikTelemetryMcp(Access, McpCors);
+        app.MapStreaikSharePointRuntimeMcp(Access, McpCors,
+            app.Configuration["Mcp:DarkIcon"], app.Configuration["Mcp:LightIcon"],
+            enableWorkflows: app.Configuration.GetValue<bool>("StreaikAgents:SharePointRuntime:EnableWorkflows"));
         app.MapStreaikMcpDiscovery(Access);
         app.MapAgentReference();
     }

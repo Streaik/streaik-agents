@@ -9,9 +9,11 @@
   <ItemGroup>
     <None Include="../../README.md" Pack="true" PackagePath="/" />
     <FrameworkReference Include="Microsoft.AspNetCore.App" />
+    <PackageReference Include="Microsoft.Agents.AI.Workflows.Declarative" Version="1.28.0" />
     <ProjectReference Include="../Streaik.Agents/Streaik.Agents.csproj" />
     <ProjectReference Include="../../../streaik-chat-completions/src/Streaik.ChatCompletions/Streaik.ChatCompletions.csproj" />
     <ProjectReference Include="../../../streaik-messages/src/Streaik.Messages/Streaik.Messages.csproj" />
+    <ProjectReference Include="../../../streaik-mcp-servers/src/Streaik.Mcp.Hosting/Streaik.Mcp.Hosting.csproj" />
     <ProjectReference Include="../../../streaik-telemetry/src/Streaik.Telemetry/Streaik.Telemetry.csproj" />
     <ProjectReference Include="../../../streaik-vercel/src/Streaik.Vercel/Streaik.Vercel.csproj" />
   </ItemGroup>

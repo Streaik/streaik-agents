@@ -37,7 +37,7 @@ internal sealed class TestAgentHost(WebApplication app, HttpClient client, Gatew
 
     public static async Task<TestAgentHost> StartAsync(bool azure = false, IAgentSource? extraSource = null, HostedToolAccess? mcp = null,
         string? signingSecret = "test-agent-tool-signing-key", TimeProvider? clock = null,
-        Action<IServiceCollection>? configureServices = null)
+        Action<IServiceCollection>? configureServices = null, bool sharePointWorkflows = false)
     {
         var builder = WebApplication.CreateSlimBuilder();
         builder.Logging.ClearProviders();
@@ -47,6 +47,7 @@ internal sealed class TestAgentHost(WebApplication app, HttpClient client, Gatew
             ["StreaikAgents:GatewayEndpoint"] = "https://gateway.example.test/base",
             ["StreaikAgents:ToolApprovalSigningSecret"] = signingSecret,
             ["StreaikAgents:GatewayScopes:0"] = DownstreamScope,
+            ["StreaikAgents:SharePointRuntime:EnableWorkflows"] = sharePointWorkflows.ToString(),
             ["Mcp:BrowserOrigins:0"] = "https://web.example.test",
             ["AzureAd:Instance"] = "https://login.microsoftonline.com/",
             ["AzureAd:TenantId"] = "00000000-0000-0000-0000-000000000002",
