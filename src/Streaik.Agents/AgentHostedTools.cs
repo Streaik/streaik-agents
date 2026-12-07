@@ -47,7 +47,9 @@ internal sealed record AgentHostedTools(HostedToolDefinition[] Client, HostedToo
                     else if (execution.ValueKind != JsonValueKind.String || !execution.ValueEquals("client"))
                         throw new JsonException("execution must be 'client' or 'server'.");
                 }
-                destination.Add(HostedToolsJson.Parse(JsonSerializer.SerializeToElement(fields)));
+                var descriptor = HostedToolsJson.Parse(JsonSerializer.SerializeToElement(fields));
+                // A client clock belongs to the device, not to the agent runtime host.
+                if (descriptor is not DateTimeToolDefinition || destination == server) destination.Add(descriptor);
             }
             catch (JsonException)
             {

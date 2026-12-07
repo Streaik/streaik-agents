@@ -13,6 +13,31 @@ public sealed class AgentGatewayTransportTests
     private const string Key = "fixture-provider-secret";
 
     [Theory]
+    [InlineData("client", false)]
+    [InlineData("server", true)]
+    public async Task Only_hosted_date_time_is_delegated_to_the_gateway(string execution, bool hosted)
+    {
+        await using var host = await TestAgentHost.StartAsync();
+        host.Gateway.Respond = call => GatewayFixture.Native(call);
+        using var request = TestAgentHost.Post("/" + Completions, new
+        {
+            agent = new { name = "Clock", transport = Completions, model = new { id = "openai/test" },
+                tools = new[] { new { type = "date_time", execution } } },
+            messages = new[] { new { role = "user", content = "What time is it?" } }
+        }, Key);
+        using var response = await host.Client.SendAsync(request);
+        Assert.True(response.IsSuccessStatusCode, await response.Content.ReadAsStringAsync());
+        var body = Assert.Single(host.Gateway.Calls).Body;
+        if (hosted)
+        {
+            var function = Assert.Single(body.GetProperty("tools").EnumerateArray()).GetProperty("function");
+            Assert.Equal("date_time", function.GetProperty("name").GetString());
+            Assert.IsType<DateTimeToolDefinition>(HostedToolsJson.ParseNamedOptions("date_time", function.GetProperty("parameters").GetProperty("date_time")));
+        }
+        else Assert.False(body.TryGetProperty("tools", out var tools) && tools.ValueKind == JsonValueKind.Array && tools.GetArrayLength() != 0);
+    }
+
+    [Theory]
     [InlineData(Completions, "mistral")]
     [InlineData(Messages, "anthropic")]
     public async Task Native_metadata_preserves_provider_json_but_not_runtime_controls(string transport, string provider)
