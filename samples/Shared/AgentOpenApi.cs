@@ -31,7 +31,7 @@ public static class AgentOpenApi
     {
         app.MapOpenApi();
         app.MapScalarApiReference(options => options
-            .AddDocument("v1", "By API family", isDefault: true)
+            .AddDocument("v1", "By family", isDefault: true)
             .AddDocument(CapabilityDocumentName, "By capability"));
     }
 
@@ -151,12 +151,13 @@ public static class AgentOpenApi
             "/v1/models" => "LLM",
             _ when path.Key.StartsWith("/v1/models/", StringComparison.Ordinal) => "LLM",
             "/api/agents" or "/api/agents/{name}" => "Agents",
+            "/v0.1/servers" => "Model Context",
             _ => other
         });
 
         var groups = new JsonArray();
         document.Tags = new HashSet<OpenApiTag>();
-        foreach (var capability in new[] { "Chat", "LLM", "Agents", other })
+        foreach (var capability in new[] { "Chat", "LLM", "Agents", "Model Context", other })
         {
             var sectionNames = new JsonArray();
             var sections = pathsByCapability[capability].GroupBy(path => RoutePrefix(path.Key))

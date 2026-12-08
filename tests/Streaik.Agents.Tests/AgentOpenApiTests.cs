@@ -50,7 +50,7 @@ public sealed class AgentOpenApiTests
         Assert.True(JsonNode.DeepEquals(family["components"], capability["components"]), "Both views should use the same components.");
 
         var scalar = await host.Client.GetStringAsync("/scalar");
-        Assert.Contains("By API family", scalar);
+        Assert.Contains("By family", scalar);
         Assert.Contains("By capability", scalar);
     }
 
@@ -125,7 +125,7 @@ public sealed class AgentOpenApiTests
             if (withBlob) services.AddSingleton(new BlobAgentSource(new AgentCatalogTests.FixtureContainer()));
         });
         var scalar = await host.Client.GetStringAsync("/scalar");
-        Assert.Contains("By API family", scalar);
+        Assert.Contains("By family", scalar);
         Assert.Contains("By capability", scalar);
 
         foreach (var documentName in new[] { "v1", "capabilities" })
@@ -139,6 +139,10 @@ public sealed class AgentOpenApiTests
             var paths = document["paths"]!;
             Assert.NotNull(paths["/v1/responses"]);
             Assert.DoesNotContain("provider API key", paths["/v1/responses"]!["post"]!["description"]!.GetValue<string>());
+            Assert.Equal(documentName == "capabilities" ? "Model Context /v0.1" : "Model Context",
+                Assert.Single(paths["/v0.1/servers"]!["get"]!["tags"]!.AsArray())!.GetValue<string>());
+            if (documentName == "capabilities")
+                Assert.Contains(document["x-tagGroups"]!.AsArray(), group => group!["name"]!.GetValue<string>() == "Model Context");
 
             var collection = paths["/api/agents"];
             var item = paths["/api/agents/{name}"];
