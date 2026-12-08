@@ -72,16 +72,17 @@ public sealed partial class AgentRuntime
         .OfType<SkillsToolDefinition>().Where(tool => tool.Allows(ToolCaller.Direct)).SelectMany(tool => tool.Skills)
         .OfType<SkillReference>().Select(reference => SkillRoute(reference).Provider);
 
-    internal static IEnumerable<string> SearchModels(IEnumerable<HostedToolDefinition> tools) => tools.Where(tool => tool.Allows(ToolCaller.Direct))
+    internal static IEnumerable<string> SearchModels(IEnumerable<HostedToolDefinition> tools) => tools
         .Select(tool => tool switch { ToolSearchDefinition search => search.Model, ResourceSearchDefinition search => search.Model,
             SkillDiscoveryDefinition discovery => discovery.Model, _ => null })
         .OfType<string>().Distinct(StringComparer.Ordinal);
 
-    internal static IEnumerable<string> SearchProviders(Agent agent)
-    {
-        var tools = AgentHostedTools.Read(agent);
-        return SearchModels(tools.Client.Concat(tools.Server)).Select(model => model[..model.IndexOf('/')]);
-    }
+    // The agent executes only direct tools locally. A delegated selector may also run in a gateway program.
+    internal static IEnumerable<string> SearchModels(AgentHostedTools tools) =>
+        SearchModels(tools.Client.Where(tool => tool.Allows(ToolCaller.Direct)).Concat(tools.Server));
+
+    internal static IEnumerable<string> SearchProviders(Agent agent) =>
+        SearchModels(AgentHostedTools.Read(agent)).Select(model => model[..model.IndexOf('/')]);
 
     private static (string Provider, string Path) SkillRoute(SkillReference reference)
     {

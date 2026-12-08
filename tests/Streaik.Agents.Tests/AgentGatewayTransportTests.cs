@@ -22,7 +22,7 @@ public sealed class AgentGatewayTransportTests
         using var request = TestAgentHost.Post("/" + Completions, new
         {
             agent = new { name = "Clock", transport = Completions, model = new { id = "openai/test" },
-                tools = new[] { new { type = "date_time", execution } } },
+                tools = new[] { new { type = "date_time", execution, allowed_callers = new[] { "direct" }, defer_loading = true } } },
             messages = new[] { new { role = "user", content = "What time is it?" } }
         }, Key);
         using var response = await host.Client.SendAsync(request);
@@ -32,7 +32,9 @@ public sealed class AgentGatewayTransportTests
         {
             var function = Assert.Single(body.GetProperty("tools").EnumerateArray()).GetProperty("function");
             Assert.Equal("date_time", function.GetProperty("name").GetString());
-            Assert.IsType<DateTimeToolDefinition>(HostedToolsJson.ParseNamedOptions("date_time", function.GetProperty("parameters").GetProperty("date_time")));
+            var descriptor = Assert.IsType<DateTimeToolDefinition>(HostedToolsJson.ParseNamedOptions("date_time", function.GetProperty("parameters").GetProperty("date_time")));
+            Assert.Equal(ToolCaller.Direct, Assert.Single(descriptor.AllowedCallers!));
+            Assert.True(descriptor.DeferLoading);
         }
         else Assert.False(body.TryGetProperty("tools", out var tools) && tools.ValueKind == JsonValueKind.Array && tools.GetArrayLength() != 0);
     }

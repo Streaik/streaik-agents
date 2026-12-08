@@ -126,7 +126,7 @@ public sealed partial class AgentRuntime
         var inferenceHeaders = ModelHeaders(answer, headers);
         var searchHeaders = new Dictionary<string, IReadOnlyDictionary<string, string>>(StringComparer.Ordinal)
             { [GetProvider(answer)] = inferenceHeaders };
-        foreach (var id in SearchModels(tools.Client.Concat(tools.Server)))
+        foreach (var id in SearchModels(tools))
         {
             var model = new AgentModel { Id = id };
             var provider = GetProvider(model);
