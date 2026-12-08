@@ -58,6 +58,8 @@ internal sealed record AgentHostedTools(HostedToolDefinition[] Client, HostedToo
                     kind == "skills" ? "invalid_agent_skill" : "invalid_agent_tool");
             }
         }
+        if (client.Concat(server).OfType<SkillDiscoveryDefinition>().Count(tool => tool.Allows(ToolCaller.Direct)) > 1)
+            throw new AgentRequestException("Configure Skill Discovery once for direct calls, at either client or server execution.", "invalid_agent_tool");
         return new(client.ToArray(), server.ToArray(), native.ToArray());
     }
 }
@@ -71,7 +73,8 @@ public sealed partial class AgentRuntime
         .OfType<SkillReference>().Select(reference => SkillRoute(reference).Provider);
 
     internal static IEnumerable<string> SearchModels(IEnumerable<HostedToolDefinition> tools) => tools.Where(tool => tool.Allows(ToolCaller.Direct))
-        .Select(tool => tool switch { ToolSearchDefinition search => search.Model, ResourceSearchDefinition search => search.Model, _ => null })
+        .Select(tool => tool switch { ToolSearchDefinition search => search.Model, ResourceSearchDefinition search => search.Model,
+            SkillDiscoveryDefinition discovery => discovery.Model, _ => null })
         .OfType<string>().Distinct(StringComparer.Ordinal);
 
     internal static IEnumerable<string> SearchProviders(Agent agent)
@@ -124,10 +127,56 @@ public sealed partial class AgentRuntime
     {
         if (target.Tools.Client.Length == 0) return null;
         try { return await HostedToolFailure.RunAsync(() => HostedToolTurn.CreateAsync(target.Tools.Client, ToolCaller.Direct, new(hostedAccess?.AuthorizeMcp,
-            hostedAccess?.ResolveSkill ?? target.ResolveSkill, hostedAccess?.CreateMcpHandler), ct,
+            hostedAccess?.ResolveSkill ?? target.ResolveSkill, hostedAccess?.CreateMcpHandler,
+            hostedAccess?.ListSkills ?? (token => ListCatalogSkillsAsync(target.SkillCatalogHeaders, token)),
+            hostedAccess?.ResolveDiscoveredSkill ?? (hostedAccess?.ListSkills is null ? null : hostedAccess.ResolveSkill) ??
+            ((reference, token) =>
+            {
+                var (provider, path) = SkillRoute(reference);
+                return DownloadSkillAsync(path, ScopeHeaders(target.SkillCatalogHeaders, new(StringComparer.Ordinal) { provider }), token);
+            })), ct,
             defaultSearchModel: target.Model.Id, resolveSearchModel: (model, token) => ResolveHostedSearchAsync(target, model, token)), ct); }
         catch (UnauthorizedAccessException) { throw new AgentRequestException("This agent is not authorized to use the configured MCP tools.", "agent_tool_not_authorized"); }
         catch (Exception error) when (error is InvalidDataException or JsonException)
         { throw new AgentRequestException("The agent tools include an invalid skill bundle or hosted configuration.", "invalid_agent_skill"); }
+    }
+
+    private async Task<SkillDiscoveryCatalog> ListCatalogSkillsAsync(IReadOnlyDictionary<string, string> headers, CancellationToken ct)
+    {
+        var skills = new Dictionary<string, DiscoverableSkill>(StringComparer.Ordinal);
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        deadline.CancelAfter(TimeSpan.FromSeconds(15));
+        var token = deadline.Token;
+        string? after = null;
+        var cursors = new HashSet<string>(StringComparer.Ordinal);
+        try
+        {
+            for (var page = 0; page < 12; page++)
+            {
+                using var request = new HttpRequestMessage(HttpMethod.Get, "v1/skills?limit=50" + (after is null ? "" : "&after=" + Uri.EscapeDataString(after)));
+                AddHeaders(request, headers);
+                using var response = await gateway.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token);
+                response.EnsureSuccessStatusCode();
+                using var body = JsonDocument.Parse(await response.Content.ReadAsStringAsync(token));
+                var result = body.RootElement;
+                if (result.ValueKind != JsonValueKind.Object || !result.TryGetProperty("data", out var data) || data.ValueKind != JsonValueKind.Array) break;
+                foreach (var item in data.EnumerateArray())
+                {
+                    if (String(item, "id") is not { Length: > 0 and <= 1025 } id || id.Count(c => c == '/') != 1 ||
+                        String(item, "name") is not { } name || String(item, "description") is not { } description) continue;
+                    if (skills.Count >= SkillDiscoveryCatalog.Limit) return new(skills.Values.ToArray(), true);
+                    skills.TryAdd(id, new(id, name, description, String(item, "default_version")));
+                }
+                if (!result.TryGetProperty("has_more", out var more) || more.ValueKind != JsonValueKind.True) return new(skills.Values.ToArray());
+                after = String(result, "last_id");
+                if (after is not { Length: > 0 and <= 1025 } || !cursors.Add(after)) break;
+            }
+        }
+        catch (Exception error) when (RoutingFailed(error, ct)) { }
+        ct.ThrowIfCancellationRequested();
+        return new(skills.Values.ToArray(), true);
+
+        static string? String(JsonElement item, string field) => item.ValueKind == JsonValueKind.Object && item.TryGetProperty(field, out var value)
+            && value.ValueKind == JsonValueKind.String ? value.GetString() : null;
     }
 }

@@ -19,6 +19,37 @@ public sealed class AgentEndpointTests
     private static readonly object ResponseBody = new { model = "GreetingAgent", input = "Say hi" };
 
     [Theory]
+    [InlineData(null, false)]
+    [InlineData("client", false)]
+    [InlineData("server", true)]
+    public async Task Skill_discovery_uses_the_configured_executor(string? execution, bool hosted)
+    {
+        await using var host = await TestAgentHost.StartAsync(azure: true);
+        host.Gateway.Respond = call => GatewayFixture.Text(call, "done");
+        var request = JsonNode.Parse("""
+            {"id":"skill-discovery-agent","agent":{"name":"Notes","model":{"id":"openai/test"},"tools":[{"type":"skill_discovery","model":"openai/search"}]},
+             "messages":[{"id":"u","role":"user","parts":[{"type":"text","text":"Find a note-taking skill"}]}]}
+            """)!;
+        if (execution is not null) request["agent"]!["tools"]![0]!["execution"] = execution;
+        using var response = await host.Client.SendAsync(TestAgentHost.Post(Chat, request, TestAgentHost.Token("alice")));
+        Assert.Contains("done", await response.Content.ReadAsStringAsync());
+        var tools = Assert.Single(host.Gateway.Calls).Body.GetProperty("tools").EnumerateArray().ToArray();
+        if (hosted)
+        {
+            var descriptor = Assert.Single(tools);
+            Assert.Equal("skill_discovery", descriptor.GetProperty("type").GetString());
+            Assert.Equal("openai/search", descriptor.GetProperty("model").GetString());
+            Assert.False(descriptor.TryGetProperty("execution", out _));
+        }
+        else
+        {
+            Assert.Equal(3, tools.Length);
+            Assert.All(tools, tool => Assert.Equal("function", tool.GetProperty("type").GetString()));
+            Assert.Contains(tools, tool => tool.GetProperty("name").ValueEquals("discover_skills"));
+        }
+    }
+
+    [Theory]
     [InlineData(true)]
     [InlineData(false)]
     public async Task ApiChat_relays_provider_MCP_decisions_without_executing_them_locally(bool approved)

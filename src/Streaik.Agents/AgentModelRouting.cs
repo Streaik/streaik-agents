@@ -6,7 +6,8 @@ using Streaik.Vercel.Models;
 namespace Streaik.Agents;
 
 internal sealed record AgentRunTarget(Agent Definition, AgentModel Model, IReadOnlyDictionary<string, string> Headers,
-    AgentHostedTools Tools, SkillArchiveResolver ResolveSkill, IReadOnlyDictionary<string, IReadOnlyDictionary<string, string>> SearchHeaders);
+    AgentHostedTools Tools, SkillArchiveResolver ResolveSkill, IReadOnlyDictionary<string, IReadOnlyDictionary<string, string>> SearchHeaders,
+    IReadOnlyDictionary<string, string> SkillCatalogHeaders);
 
 public sealed partial class AgentRuntime
 {
@@ -73,7 +74,7 @@ public sealed partial class AgentRuntime
 
     internal async Task<IReadOnlyList<AgentRunTarget>> ResolveTargetsAsync(IReadOnlyList<Agent> agents, IReadOnlyList<ChatMessage> messages,
         Func<Agent, AgentModel, bool, ValueTask<IReadOnlyDictionary<string, string>?>> headersFor, CancellationToken ct,
-        AgentRunAccounting? accounting = null)
+        AgentRunAccounting? accounting = null, Func<ValueTask<IReadOnlyDictionary<string, string>?>>? skillCatalogHeaders = null)
     {
         ct.ThrowIfCancellationRequested();
         var plans = agents.Select(agent =>
@@ -110,14 +111,15 @@ public sealed partial class AgentRuntime
             if (router is not null && candidates.Length > 1 && await headersFor(agent, router, true) is { } routerHeaders)
                 answer = await SelectModelAsync(agent, router, candidates, catalog, messages, ModelHeaders(router, routerHeaders), ct, accounting) ?? answer;
 
-            targets.Add(await CreateTargetAsync(agent, answer, headersFor));
+            targets.Add(await CreateTargetAsync(agent, answer, headersFor, skillCatalogHeaders));
         }
         ct.ThrowIfCancellationRequested();
         return targets;
     }
 
     internal async Task<AgentRunTarget> CreateTargetAsync(Agent agent, AgentModel answer,
-        Func<Agent, AgentModel, bool, ValueTask<IReadOnlyDictionary<string, string>?>> headersFor)
+        Func<Agent, AgentModel, bool, ValueTask<IReadOnlyDictionary<string, string>?>> headersFor,
+        Func<ValueTask<IReadOnlyDictionary<string, string>?>>? skillCatalogHeaders = null)
     {
         var headers = await headersFor(agent, answer, false) ?? EmptyHeaders;
         var tools = AgentHostedTools.Read(agent);
@@ -140,11 +142,22 @@ public sealed partial class AgentRuntime
             foreach (var provider in SkillProviders(agent).Distinct(StringComparer.Ordinal))
                 if (!skillHeaders.ContainsKey(provider))
                     skillHeaders[provider] = await headersFor(agent, new AgentModel { Id = $"{provider}/skill" }, false) ?? EmptyHeaders;
+        var serverDiscovery = tools.Server.OfType<SkillDiscoveryDefinition>().Any(tool => tool.Allows(ToolCaller.Direct));
+        var catalogHeaders = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        if (serverDiscovery || tools.Client.OfType<SkillDiscoveryDefinition>().Any(tool => tool.Allows(ToolCaller.Direct)))
+        {
+            foreach (var (name, value) in headers) catalogHeaders.TryAdd(name, value);
+            if (skillCatalogHeaders is not null && await skillCatalogHeaders() is { } catalogCredentials)
+                foreach (var (name, value) in catalogCredentials.Where(pair => IsProviderKey(pair.Key)))
+                    catalogHeaders.TryAdd(name, value);
+            if (serverDiscovery)
+                foreach (var (name, value) in catalogHeaders.Where(pair => IsProviderKey(pair.Key))) inferenceHeaders.TryAdd(name, value);
+        }
         return new AgentRunTarget(agent, answer, inferenceHeaders, tools, (reference, cancellationToken) =>
         {
             var (provider, path) = SkillRoute(reference);
             return DownloadSkillAsync(path, ScopeHeaders(skillHeaders[provider], new(StringComparer.Ordinal) { provider }), cancellationToken);
-        }, searchHeaders);
+        }, searchHeaders, catalogHeaders);
     }
 
     private static string? ModelType(string? value) => string.IsNullOrWhiteSpace(value) ? null : value.Trim().ToLowerInvariant();

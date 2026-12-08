@@ -5,6 +5,17 @@ namespace Streaik.Agents.HeaderAuth;
 
 internal sealed class HeaderGatewayHeaders : IAgentGatewayHeaders
 {
+    public ValueTask<IReadOnlyDictionary<string, string>?> GetSkillCatalogHeadersAsync(HttpContext context, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var (name, values) in context.Request.Headers)
+            if (name.StartsWith("x-", StringComparison.OrdinalIgnoreCase) && name.EndsWith("-key", StringComparison.OrdinalIgnoreCase)
+                && values.Count == 1 && values[0]?.Trim() is { Length: > 0 } key && !key.Any(c => char.IsWhiteSpace(c) || char.IsControl(c) || c == ','))
+                headers.TryAdd(name, key);
+        return ValueTask.FromResult<IReadOnlyDictionary<string, string>?>(headers);
+    }
+
     public ValueTask<IReadOnlyDictionary<string, string>> GetHeadersAsync(HttpContext context, Agent agent, CancellationToken cancellationToken)
         => GetHeadersAsync(context, agent, singleProvider: true, cancellationToken);
 

@@ -45,6 +45,10 @@ public interface IAgentGatewayHeaders
     /// <summary>Indicates whether an unscoped provider API key is unambiguous for this request.</summary>
     ValueTask<IReadOnlyDictionary<string, string>> GetHeadersAsync(HttpContext context, Agent agent,
         bool singleProvider, CancellationToken cancellationToken) => GetHeadersAsync(context, agent, cancellationToken);
+
+    /// <summary>Optional provider-named credentials for the caller's skill catalog on the configured gateway.</summary>
+    ValueTask<IReadOnlyDictionary<string, string>?> GetSkillCatalogHeadersAsync(HttpContext context, CancellationToken cancellationToken)
+        => ValueTask.FromResult<IReadOnlyDictionary<string, string>?>(null);
 }
 
 public sealed class AgentGatewayAuthenticationException(string message, bool forbidden = false) : Exception(message)

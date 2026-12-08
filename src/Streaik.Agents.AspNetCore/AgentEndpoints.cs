@@ -113,6 +113,8 @@ public static class AgentEndpoints
                 .Concat(participants.SelectMany(AgentRuntime.SkillProviders)).Concat(participants.SelectMany(AgentRuntime.SearchProviders));
             var singleProvider = saved?.SingleProvider ?? providers.Distinct(StringComparer.Ordinal).Take(2).Count() == 1;
             var headerCache = new Dictionary<(Agent, AgentModel), IReadOnlyDictionary<string, string>>();
+            async ValueTask<IReadOnlyDictionary<string, string>?> SkillCatalogHeaders() => credentials is null
+                ? null : await credentials.GetSkillCatalogHeadersAsync(context, ct);
 
             async ValueTask<IReadOnlyDictionary<string, string>?> HeadersFor(Agent agent, AgentModel model, bool optional)
             {
@@ -148,7 +150,7 @@ public static class AgentEndpoints
             {
                 var restored = new List<AgentRunTarget>(saved.Targets.Length);
                 foreach (var target in saved.Targets)
-                    restored.Add(await runtime.CreateTargetAsync(target.Definition, target.Model, HeadersFor));
+                    restored.Add(await runtime.CreateTargetAsync(target.Definition, target.Model, HeadersFor, SkillCatalogHeaders));
                 targets = restored;
                 if (saved.Owner != await GetOwnerAsync(targets)) throw InvalidContinuation();
                 if (resume!.Results.Count != saved.Calls.Length || saved.Calls.Any(call => !resume.Results.ContainsKey(call.Call.CallId)))
@@ -161,7 +163,7 @@ public static class AgentEndpoints
             }
             else
             {
-                targets = await runtime.ResolveTargetsAsync(participants, input.Messages, HeadersFor, ct, accounting);
+                targets = await runtime.ResolveTargetsAsync(participants, input.Messages, HeadersFor, ct, accounting, SkillCatalogHeaders);
                 if (standard && input.Agents.Count > 1 && input.Options?.Tools is { Count: > 0 } && input.Options.ToolMode is not NoneChatToolMode)
                     exchange = new();
             }
