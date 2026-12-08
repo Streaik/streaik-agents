@@ -46,9 +46,10 @@ curl "https://agents.streaik.net/v1/responses" \
 ```bash
 curl "https://agents.streaik.net/v1/responses" \
   -H "Content-Type: application/json" \
-  -H "Authorization: Bearer $OPENAI_API_KEY" \
+  -H "X-OpenAI-Key: $OPENAI_API_KEY" \
+  -H "X-Google-Key: $GOOGLE_API_KEY" \
   -d '{
-    "models": ["GoogleSearchAgent", "OpenAIAgent"],
+    "models": ["GoogleAgent", "OpenAIAgent"],
     "workflow_type": "sequential",
     "input": "Say hi"
   }'
