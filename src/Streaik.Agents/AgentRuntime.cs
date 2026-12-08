@@ -75,7 +75,7 @@ public sealed partial class AgentRuntime(HttpClient gateway, HostedToolAccess? h
     internal async Task<AgentResponse> RunResolvedAsync(AgentRunTarget target, IEnumerable<ChatMessage> messages, ChatOptions? options,
         CancellationToken cancellationToken, AgentMcpApprovals? approvals = null, AgentRunAccounting? accounting = null, bool standardProtocol = false)
     {
-        await using var turn = await OpenToolsAsync(target, cancellationToken);
+        await using var turn = await OpenToolsAsync(target, cancellationToken, !standardProtocol && approvals is not null);
         return await CreateAgent(target, turn, accounting: accounting, approvals: approvals, standardProtocol: standardProtocol).RunAsync(messages,
             options: options is null ? null : new ChatClientAgentRunOptions(options), cancellationToken: cancellationToken);
     }
@@ -84,7 +84,7 @@ public sealed partial class AgentRuntime(HttpClient gateway, HostedToolAccess? h
         [EnumeratorCancellation] CancellationToken cancellationToken, AgentMcpApprovals? approvals = null, bool reportHostedActivity = false,
         AgentRunAccounting? accounting = null, bool standardProtocol = false)
     {
-        await using var turn = await OpenToolsAsync(target, cancellationToken);
+        await using var turn = await OpenToolsAsync(target, cancellationToken, !standardProtocol && approvals is not null);
         await foreach (var update in CreateAgent(target, turn, accounting: accounting, approvals: approvals, reportHostedActivity: reportHostedActivity, standardProtocol: standardProtocol).RunStreamingAsync(messages,
             options: options is null ? null : new ChatClientAgentRunOptions(options), cancellationToken: cancellationToken)) yield return update;
     }
@@ -93,6 +93,9 @@ public sealed partial class AgentRuntime(HttpClient gateway, HostedToolAccess? h
         AgentMcpApprovals? approvals = null, bool reportHostedActivity = false, bool standardProtocol = false, string? agentId = null)
     {
         var definition = target.Definition;
+        if (!standardProtocol && approvals is not null && GetTransport(definition) != Agent.DefaultTransport &&
+            target.Tools.Server.OfType<ApprovableHostedToolDefinition>().Any(tool => tool.RequireApproval is not McpApprovalPolicy.Never))
+            throw NativeGatewayProtocol.Unsupported("Approval-enabled gateway tools require the Responses transport. Use 'never' to run them without a prompt.");
         IChatClient client = GetTransport(definition) switch
         {
             Agent.DefaultTransport => new ResponsesChatClient(gateway, definition.Name!, target.Model, target.Headers, defaults, accounting,

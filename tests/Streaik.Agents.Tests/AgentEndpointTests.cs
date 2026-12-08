@@ -19,6 +19,67 @@ public sealed class AgentEndpointTests
     private static readonly object ResponseBody = new { model = "GreetingAgent", input = "Say hi" };
 
     [Theory]
+    [InlineData(true, true)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(false, false)]
+    public async Task Skill_discovery_approval_pauses_before_listing_on_chat_and_responses(bool ui, bool approve)
+    {
+        var listings = 0;
+        await using var host = await TestAgentHost.StartAsync(azure: true, signingSecret: "test-skill-signing-key",
+            mcp: new HostedToolAccess(ListSkills: _ =>
+            {
+                listings++;
+                return Task.FromResult(new SkillDiscoveryCatalog([new("openai/packing", "packing-guide", "Packing directions")]));
+            }));
+        host.Gateway.Respond = call =>
+        {
+            var history = call.Body.GetProperty("input").GetRawText();
+            if (history.Contains("function_call_output", StringComparison.Ordinal))
+            {
+                Assert.Contains(approve ? "packing-guide" : "declined", history);
+                return GatewayFixture.Text(call, "done");
+            }
+            Assert.Equal("discover_skills", Assert.Single(call.Body.GetProperty("tools").EnumerateArray()).GetProperty("name").GetString());
+            return GatewayFixture.Complete(call, [new { type = "function_call", call_id = "call_discover", name = "discover_skills", arguments = "{}" }]);
+        };
+        var request = JsonNode.Parse("""
+            {"agent":{"name":"Notes","model":{"id":"openai/test"},"tools":[{"type":"skill_discovery","allowed_tools":{"read_only":true}}]}}
+            """)!;
+        if (ui)
+        {
+            request["id"] = "discovery-approval";
+            request["messages"] = JsonNode.Parse("""[{"id":"u","role":"user","parts":[{"type":"text","text":"Find skills"}]}]""");
+        }
+        else request["input"] = "Find skills";
+        var route = ui ? Chat : Responses;
+        var token = TestAgentHost.Token("alice");
+        using var first = await host.Client.SendAsync(TestAgentHost.Post(route, request, token));
+        var wire = await first.Content.ReadAsStringAsync();
+        Assert.True(first.IsSuccessStatusCode, wire);
+        Assert.Equal(0, listings);
+        if (ui)
+        {
+            var parts = Events(wire, out _);
+            var decision = HostedDecision(Assert.Single(parts, part => EventType(part) == "tool-input-available"),
+                Assert.Single(parts, part => EventType(part) == "tool-approval-request"), approve);
+            request["messages"]!.AsArray().Add(new JsonObject { ["id"] = "a", ["role"] = "assistant", ["parts"] = new JsonArray(decision) });
+        }
+        else
+        {
+            var output = JsonNode.Parse(wire)!["output"]!.AsArray();
+            var pending = Assert.Single(output, item => (string?)item?["type"] == "mcp_approval_request")!;
+            request["input"] = new JsonArray(new JsonObject { ["role"] = "user", ["content"] = "Find skills" },
+                new JsonObject { ["type"] = "mcp_approval_response", ["approval_request_id"] = (string?)pending["id"], ["approve"] = approve });
+        }
+        using var resumed = await host.Client.SendAsync(TestAgentHost.Post(route, request, token));
+        var final = await resumed.Content.ReadAsStringAsync();
+        Assert.True(resumed.IsSuccessStatusCode, final);
+        Assert.Contains("done", final);
+        Assert.Equal(approve ? 1 : 0, listings);
+    }
+
+    [Theory]
     [InlineData(null, false)]
     [InlineData("client", false)]
     [InlineData("server", true)]

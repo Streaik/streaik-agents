@@ -62,7 +62,7 @@ public sealed partial class AgentRuntime
         var agents = new List<AIAgent>(targets.Count);
         foreach (var target in targets)
         {
-            var turn = await OpenToolsAsync(target, ct);
+            var turn = await OpenToolsAsync(target, ct, enforceBuiltInApprovals: !standardProtocol);
             if (turn is not null) turns.Items.Add(turn);
             var defaults = options;
             if (standardProtocol && workflow.Type == "magentic" && agents.Count == 0 && options is not null)

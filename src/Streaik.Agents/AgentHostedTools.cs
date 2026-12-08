@@ -124,7 +124,7 @@ public sealed partial class AgentRuntime
         catch { zip.Dispose(); throw; }
     }
 
-    private async Task<HostedToolTurn?> OpenToolsAsync(AgentRunTarget target, CancellationToken ct)
+    private async Task<HostedToolTurn?> OpenToolsAsync(AgentRunTarget target, CancellationToken ct, bool enforceBuiltInApprovals = false)
     {
         if (target.Tools.Client.Length == 0) return null;
         try { return await HostedToolFailure.RunAsync(() => HostedToolTurn.CreateAsync(target.Tools.Client, ToolCaller.Direct, new(hostedAccess?.AuthorizeMcp,
@@ -136,7 +136,8 @@ public sealed partial class AgentRuntime
                 var (provider, path) = SkillRoute(reference);
                 return DownloadSkillAsync(path, ScopeHeaders(target.SkillCatalogHeaders, new(StringComparer.Ordinal) { provider }), token);
             })), ct,
-            defaultSearchModel: target.Model.Id, resolveSearchModel: (model, token) => ResolveHostedSearchAsync(target, model, token)), ct); }
+            defaultSearchModel: target.Model.Id, resolveSearchModel: (model, token) => ResolveHostedSearchAsync(target, model, token),
+            enforceBuiltInApprovals: enforceBuiltInApprovals), ct); }
         catch (UnauthorizedAccessException) { throw new AgentRequestException("This agent is not authorized to use the configured MCP tools.", "agent_tool_not_authorized"); }
         catch (Exception error) when (error is InvalidDataException or JsonException)
         { throw new AgentRequestException("The agent tools include an invalid skill bundle or hosted configuration.", "invalid_agent_skill"); }

@@ -38,9 +38,14 @@ internal sealed class ResponsesChatClient(HttpClient gateway, string agentId, Ag
             AccountFor(result, ref usage);
             continuation.Complete(result, approvals?.Execution, model.Id);
             review = await ReadApprovalsAsync(result, cancellationToken);
-            if (IsOutputLimit(result) || review.Count > 0 || !await ContinueHostedAsync(result, input, round, options, cancellationToken)) break;
+            if (IsOutputLimit(result) || review.Count > 0 || HostedCall(result, round, options) is not { } call) break;
+            if (await InvokeHostedAsync(result, call, input, null, cancellationToken) is { } pending)
+            {
+                review.Add(pending);
+                break;
+            }
         }
-        var calls = IsOutputLimit(result) ? [] : GetFunctionCalls(result, options).ToList();
+        var calls = IsOutputLimit(result) || review.Count != 0 ? [] : GetFunctionCalls(result, options).ToList();
         var contents = new List<AIContent>();
         if (GetText(result) is { Length: > 0 } text) contents.Add(new TextContent(text));
         contents.AddRange(calls);
@@ -155,13 +160,6 @@ internal sealed class ResponsesChatClient(HttpClient gateway, string agentId, Ag
         return await approvals.ObserveAsync(model.Id, result, ct);
     }
 
-    private async Task<bool> ContinueHostedAsync(ResponseResult result, List<ResponseInputItem> input, int round, ChatOptions? options, CancellationToken ct)
-    {
-        if (HostedCall(result, round, options) is not { } call) return false;
-        await InvokeHostedAsync(result, call, input, null, ct);
-        return true;
-    }
-
     private ResponseFunctionCallItem? HostedCall(ResponseResult result, int round, ChatOptions? options)
     {
         if (hosted is null) return null;
@@ -174,7 +172,7 @@ internal sealed class ResponsesChatClient(HttpClient gateway, string agentId, Ag
         return calls[0];
     }
 
-    private async Task<AgentExecutionApproval.Request?> InvokeHostedAsync(ResponseResult result, ResponseFunctionCallItem call, List<ResponseInputItem> input,
+    private async Task<AIContent?> InvokeHostedAsync(ResponseResult result, ResponseFunctionCallItem call, List<ResponseInputItem> input,
         Func<HostedToolActivity, Task>? observe, CancellationToken ct)
     {
         using var arguments = JsonDocument.Parse(call.Arguments);
@@ -182,7 +180,9 @@ internal sealed class ResponsesChatClient(HttpClient gateway, string agentId, Ag
             ? await hosted!.InvokeAsync(call.Name, call.CallId, arguments.RootElement, ct)
             : await hosted!.InvokeAsync(call.Name, call.CallId, arguments.RootElement, observe, ct);
         if (outcome is McpCallOutcome.ApprovalRequired { Approval: var approval } && approvals?.Execution is { } execution)
-            return await execution.IssueAsync(model.Id, new("local", approval.ServerLabel, approval.ToolName, approval.CallId), approval.Input, ct);
+            return await execution.IssueAsync(model.Id, AgentExecutionApproval.Call.Local(approval), approval.Input, ct);
+        if (outcome is McpCallOutcome.ApprovalRequired { Approval: var native } && approvals is not null && HostedToolTurn.IsBuiltInApproval(native.EndpointBinding))
+            return approvals.IssueNative(model.Id, native);
         if (outcome is not McpCallOutcome.Completed completed)
             throw new AgentRequestException("This MCP call requires approval before execution and was not dispatched.", "mcp_approval_required");
         // Replay the native assistant segment in provider order, not grouped by item type.
@@ -256,23 +256,30 @@ internal sealed class ResponsesChatClient(HttpClient gateway, string agentId, Ag
         public Dictionary<string, string> Proofs { get; } = new(StringComparer.Ordinal);
         public Dictionary<string, string> History { get; } = new(StringComparer.Ordinal);
         public Dictionary<string, (string Id, JsonElement Input, AgentExecutionApproval.Receipt Receipt)> Forwarded { get; } = new(StringComparer.Ordinal);
+        public HashSet<string> NativeForwarded { get; } = new(StringComparer.Ordinal);
         public List<AgentExecutionApproval.Request> Receipts { get; } = [];
 
         public void Complete(ResponseResult response, AgentExecutionApproval? execution, string? model)
         {
-            if (Forwarded.Count == 0) return;
-            Items.RemoveAll(item => item is ResponseMcpApprovalRequestItem or ResponseMcpApprovalResponseItem);
+            if (Forwarded.Count == 0 && NativeForwarded.Count == 0) return;
+            bool ForwardedId(string? id) => id is not null && (Forwarded.ContainsKey(id) || NativeForwarded.Contains(id));
+            Items.RemoveAll(item => item is ResponseMcpApprovalRequestItem request && ForwardedId(request.Id)
+                || item is ResponseMcpApprovalResponseItem reply && ForwardedId(reply.ApprovalRequestId));
             foreach (var item in response.OutputItems.OfType<ResponseMcpCallItem>())
             {
-                if (item.ApprovalRequestId is not { } approvalId || !Forwarded.Remove(approvalId, out var result)) continue;
+                if (!ForwardedId(item.ApprovalRequestId)) continue;
                 var proof = item.Id is { } id ? AgentExecutionApproval.Proof(response, AgentExecutionApproval.HistoryKey, id) : null;
-                var output = JsonSerializer.SerializeToElement(item, ResponseJson.Default);
-                if (execution is not null && output.GetRawText().Length <= 512 * 1024)
-                    Receipts.Add(execution.Complete(model, result.Id, result.Input, result.Receipt with { HistoryProof = proof }, output));
+                if (execution is not null && Forwarded.TryGetValue(item.ApprovalRequestId!, out var result))
+                {
+                    var output = JsonSerializer.SerializeToElement(item, ResponseJson.Default);
+                    if (output.GetRawText().Length <= 512 * 1024)
+                        Receipts.Add(execution.Complete(model, result.Id, result.Input, result.Receipt with { HistoryProof = proof }, output));
+                }
                 Items.Add(item);
                 if (item.Id is { } itemId && proof is not null) History[itemId] = proof;
             }
             Forwarded.Clear();
+            NativeForwarded.Clear();
             Proofs.Clear();
         }
     }
@@ -288,7 +295,32 @@ internal sealed class ResponsesChatClient(HttpClient gateway, string agentId, Ag
         {
             if (standardProtocol && hosted is not null && message.Contents.OfType<FunctionCallContent>().Any(call => hosted.Owns(call.Name)))
                 throw new AgentRequestException("Caller tool history cannot represent an agent-hosted tool.", "invalid_agent_tool");
-            continuation.Items.AddRange(MapMessage(message));
+            foreach (var item in MapMessage(message))
+            {
+                if (item is not ResponseMcpApprovalResponseItem reply || approvals?.Ticket(reply.ApprovalRequestId, model.Id) is not { } ticket)
+                {
+                    continuation.Items.Add(item);
+                    continue;
+                }
+                if (ticket.Local is { } local)
+                {
+                    var output = DeniedHosted;
+                    if (reply.Approve == true)
+                    {
+                        if (hosted is null || await hosted.ResumeApprovedAsync(local, ct) is not McpCallOutcome.Completed result)
+                            throw AgentExecutionApproval.Invalid();
+                        output = result.Output;
+                    }
+                    AddLocal(continuation.Items, AgentExecutionApproval.Call.Local(local), local.Input, output);
+                }
+                else
+                {
+                    continuation.Items.Add(ticket.Item);
+                    continuation.Items.Add(reply);
+                    continuation.NativeForwarded.Add(reply.ApprovalRequestId!);
+                    continuation.Proofs.Add(reply.ApprovalRequestId!, ticket.GatewayProof!);
+                }
+            }
             foreach (var decision in message.Contents.OfType<AgentExecutionApproval.Decision>())
             {
                 if (approvals?.Execution is not { } execution) throw new InvalidOperationException("Missing MCP continuation handler.");
@@ -297,7 +329,7 @@ internal sealed class ResponsesChatClient(HttpClient gateway, string agentId, Ag
                 if (Streaik.Vercel.Security.HostedToolContinuation.IsResult(decision.Part))
                 {
                     var (receipt, input, output) = await execution.ReadResultAsync(model.Id, decision, ct);
-                    if (receipt.Call.Kind == "native")
+                    if (receipt.Call.IsForwarded)
                     {
                         var item = output.Deserialize<ResponseMcpCallItem>(ResponseJson.Default);
                         if (item?.ApprovalRequestId != receipt.Call.CallId || item.ServerLabel != receipt.Call.Server || item.Name != receipt.Call.Name)
@@ -309,9 +341,9 @@ internal sealed class ResponsesChatClient(HttpClient gateway, string agentId, Ag
                     continue;
                 }
                 if (completed.Contains($"run_{id}")) continue;
-                var (pending, args, approved, descriptor) = await execution.ReadDecisionAsync(model.Id, decision, ct);
+                var (pending, args, approved, binding) = await execution.ReadDecisionAsync(model.Id, decision, ct);
                 var completion = new AgentExecutionApproval.Receipt(pending, approved);
-                if (pending.Kind == "native")
+                if (pending.IsForwarded)
                 {
                     var arguments = pending.Arguments ?? "{}";
                     if (arguments.Length > 65536 || !JsonElement.DeepEquals(args, JsonSerializer.Deserialize<JsonElement>(arguments))) throw AgentExecutionApproval.Invalid();
@@ -325,7 +357,7 @@ internal sealed class ResponsesChatClient(HttpClient gateway, string agentId, Ag
                 if (approved)
                 {
                     if (hosted is null || await hosted.ResumeApprovedAsync(new(id, pending.CallId, pending.Server,
-                        McpToolSession.EndpointBinding(descriptor.ServerUrl), pending.Name, ToolCaller.Direct, args), ct) is not McpCallOutcome.Completed done)
+                        binding, pending.Name, ToolCaller.Direct, args), ct) is not McpCallOutcome.Completed done)
                         throw AgentExecutionApproval.Invalid();
                     value = done.Output;
                     if (value.GetRawText().Length > 512 * 1024) throw new AgentRequestException("The MCP result is too large.", "mcp_approval_invalid");
@@ -338,9 +370,10 @@ internal sealed class ResponsesChatClient(HttpClient gateway, string agentId, Ag
     }
 
     private static readonly JsonElement DeniedMcp = JsonSerializer.SerializeToElement("The user declined to run the MCP tool.");
+    private static readonly JsonElement DeniedHosted = JsonSerializer.SerializeToElement("The user declined to run the hosted tool.");
     private static void AddLocal(List<ResponseInputItem> items, AgentExecutionApproval.Call call, JsonElement input, JsonElement output)
     {
-        items.Add(new ResponseFunctionCallItem { CallId = call.CallId, Name = HostedToolTurn.McpFunctionName("", call.Server, call.Name), Arguments = input.GetRawText() });
+        items.Add(new ResponseFunctionCallItem { CallId = call.CallId, Name = call.LocalFunction, Arguments = input.GetRawText() });
         items.Add(new ResponseFunctionCallOutputItem { CallId = call.CallId, Output = HostedToolOutput.Text(output) });
     }
 
@@ -377,6 +410,8 @@ internal sealed class ResponsesChatClient(HttpClient gateway, string agentId, Ag
                 tools.Add(new ResponseToolDefinition { Type = type, Extra = descriptor.EnumerateObject()
                     .Where(field => field.Name != "type").ToDictionary(field => field.Name, field => field.Value, StringComparer.Ordinal) });
                 tools[^1].Extra!["name"] = JsonSerializer.SerializeToElement(type);
+                if (standardProtocol && tool is ApprovableHostedToolDefinition)
+                    tools[^1].Extra!["require_approval"] = JsonSerializer.SerializeToElement("never");
             }
         }
         if (enableTools && nativeTools is { Length: > 0 }) (tools ??= []).AddRange(nativeTools);

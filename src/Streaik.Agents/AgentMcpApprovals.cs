@@ -16,14 +16,33 @@ internal sealed class AgentMcpApprovals(bool ui, string? nativeScope, string? re
 {
     private readonly HashSet<string> replayed = new(StringComparer.Ordinal);
     internal AgentExecutionApproval? Execution => ui ? execution : null;
+    internal sealed record NativeTicket(string? Model, ResponseMcpApprovalRequestItem Item, string? GatewayProof = null,
+        McpExecutionApproval? Local = null);
+    private IReadOnlyDictionary<string, JsonElement> tickets = new Dictionary<string, JsonElement>();
 
     public void ValidateNative(IEnumerable<ResponseMcpApprovalResponseItem> items)
     {
         var replies = items.ToArray();
         if (replies.Length == 0) return;
         if (nativeScope is null || replies.Any(item => item.ApprovalRequestId is not { Length: > 0 and <= 256 } || item.Approve is null)
-            || !decisions.Consume(nativeScope, replies.Select(item => item.ApprovalRequestId!).ToArray()))
+            || !decisions.Consume(nativeScope, replies.Select(item => item.ApprovalRequestId!).ToArray(), out tickets))
             throw new AgentRequestException("Unknown, unauthorized, or already used MCP approval.", "mcp_approval_invalid");
+    }
+
+    internal NativeTicket? Ticket(string? id, string? model)
+    {
+        if (id is null || !tickets.TryGetValue(id, out var proof)) return null;
+        var ticket = proof.Deserialize<NativeTicket>(ResponseJson.Default);
+        return ticket is not null && ticket.Model == model ? ticket : throw AgentExecutionApproval.Invalid();
+    }
+
+    internal NativeResponseContent IssueNative(string? model, McpExecutionApproval pending)
+    {
+        if (ui || nativeScope is null) throw new AgentRequestException("Hosted approval on Responses requires an authenticated caller.", "mcp_approval_not_authorized");
+        var item = new ResponseMcpApprovalRequestItem { Id = $"mcpr_{pending.ApprovalId}", ServerLabel = pending.ServerLabel,
+            Name = pending.ToolName, Arguments = pending.Input.GetRawText() };
+        decisions.Observe(nativeScope, item.Id, JsonSerializer.SerializeToElement(new NativeTicket(model, item, Local: pending), ResponseJson.Default));
+        return new(item);
     }
 
     public async Task<List<AIContent>> ObserveAsync(string? model, ResponseResult response, CancellationToken ct)
@@ -34,7 +53,13 @@ internal sealed class AgentMcpApprovals(bool ui, string? nativeScope, string? re
             throw new InvalidOperationException("The upstream returned an invalid MCP approval ID.");
         if (!ui)
         {
-            if (nativeScope is not null) decisions.Observe(nativeScope, approvals.Select(item => item.Id!));
+            if (nativeScope is not null)
+                foreach (var item in approvals)
+                {
+                    var proof = AgentExecutionApproval.Proof(response, AgentExecutionApproval.ProofsKey, item.Id!);
+                    if (proof is null) decisions.Observe(nativeScope, [item.Id!]);
+                    else decisions.Observe(nativeScope, item.Id!, JsonSerializer.SerializeToElement(new NativeTicket(model, item, proof), ResponseJson.Default));
+                }
             return approvals.Select(item => (AIContent)new NativeResponseContent(item)).ToList();
         }
         var approvalIds = approvals.Select(item => item.Id).ToHashSet(StringComparer.Ordinal);
@@ -50,8 +75,10 @@ internal sealed class AgentMcpApprovals(bool ui, string? nativeScope, string? re
                 && tool.Extra?.GetValueOrDefault("require_approval") is { ValueKind: JsonValueKind.String } policy && policy.ValueEquals("never")))
                 throw new AgentRequestException("The provider requested approval for an MCP server with approval disabled.", "mcp_approval_invalid");
             using var arguments = JsonDocument.Parse(args, new JsonDocumentOptions { AllowDuplicateProperties = false });
-            result.Add(await execution.IssueAsync(model, new("native", server, name, approval.Id!, args,
-                AgentExecutionApproval.Proof(response, AgentExecutionApproval.ProofsKey, approval.Id!)), arguments.RootElement.Clone(), ct));
+            var proof = AgentExecutionApproval.Proof(response, AgentExecutionApproval.ProofsKey, approval.Id!);
+            var builtIn = proof is not null && server == HostedToolTurn.BuiltInServerLabel && approval.Id!.StartsWith("mcpr_streaik_", StringComparison.Ordinal);
+            result.Add(await execution.IssueAsync(model, new(builtIn ? "native-builtin" : "native", server, name, approval.Id!, args, proof),
+                arguments.RootElement.Clone(), ct));
         }
         return result;
     }

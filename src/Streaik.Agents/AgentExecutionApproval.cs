@@ -11,7 +11,15 @@ internal sealed class AgentExecutionApproval(string? scope, ToolApprovalSigner? 
 {
     internal const string ProofsKey = "streaik_mcp_approvals";
     internal const string HistoryKey = "streaik_mcp_history";
-    internal sealed record Call(string Kind, string Server, string Name, string CallId, string? Arguments = null, string? Proof = null, string? Binding = null);
+    internal sealed record Call(string Kind, string Server, string Name, string CallId, string? Arguments = null, string? Proof = null, string? Binding = null)
+    {
+        internal static Call Local(McpExecutionApproval approval) => HostedToolTurn.IsBuiltInApproval(approval.EndpointBinding)
+            ? new("builtin", approval.ServerLabel, approval.ToolName, approval.CallId, Binding: approval.EndpointBinding)
+            : new("local", approval.ServerLabel, approval.ToolName, approval.CallId);
+
+        internal bool IsForwarded => Kind is "native" or "native-builtin";
+        internal string LocalFunction => Kind == "builtin" ? Name : HostedToolTurn.McpFunctionName("", Server, Name);
+    }
     internal sealed record Receipt(Call Call, bool Approved, string? HistoryProof = null);
     internal sealed class Request(IReadOnlyList<UIMessagePart> parts) : AIContent
     {
@@ -30,19 +38,18 @@ internal sealed class AgentExecutionApproval(string? scope, ToolApprovalSigner? 
     {
         try
         {
-            var descriptor = await DescriptorAsync(call, ct);
-            call = call with { Binding = McpToolSession.EndpointBinding(descriptor.ServerUrl) };
+            call = call with { Binding = await BindingAsync(call, ct) };
             return new(wire.Request(Scope(model), call.Name, call.Server, input, call));
         }
         catch (Exception error) when (error is InvalidDataException or JsonException or UnauthorizedAccessException) { throw Invalid(); }
     }
 
-    internal async Task<(Call Call, JsonElement Input, bool Approved, McpToolDefinition Descriptor)> ReadDecisionAsync(string? model, Decision decision, CancellationToken ct)
+    internal async Task<(Call Call, JsonElement Input, bool Approved, string Binding)> ReadDecisionAsync(string? model, Decision decision, CancellationToken ct)
     {
         try
         {
             var (call, input, approved) = wire.ReadDecision<Call>(decision.Role, decision.Part, Scope(model));
-            return (call, input, approved, await DescriptorAsync(call, ct));
+            return (call, input, approved, await BindingAsync(call, ct));
         }
         catch (Exception error) when (error is InvalidDataException or JsonException or UnauthorizedAccessException or ToolApprovalSignatureException)
         { throw Invalid(); }
@@ -53,7 +60,7 @@ internal sealed class AgentExecutionApproval(string? scope, ToolApprovalSigner? 
         try
         {
             var result = wire.ReadResult<Receipt>(decision.Role, decision.Part, Scope(model));
-            _ = await DescriptorAsync(result.Receipt.Call, ct);
+            _ = await BindingAsync(result.Receipt.Call, ct);
             return result;
         }
         catch (Exception error) when (error is InvalidDataException or JsonException or UnauthorizedAccessException or ToolApprovalSignatureException)
@@ -63,9 +70,16 @@ internal sealed class AgentExecutionApproval(string? scope, ToolApprovalSigner? 
     internal Request Complete(string? model, string id, JsonElement input, Receipt receipt, JsonElement output) =>
         new(wire.Complete(Scope(model), id, receipt.Call.Name, input, receipt, output));
 
-    private async Task<McpToolDefinition> DescriptorAsync(Call call, CancellationToken ct)
+    private async Task<string> BindingAsync(Call call, CancellationToken ct)
     {
         if (call is not { Server.Length: > 0 and <= 256, Name.Length: > 0 and <= 256, CallId.Length: > 0 and <= 256 }) throw Invalid();
+        if (call.Kind is "builtin" or "native-builtin")
+        {
+            var binding = HostedToolTurn.BuiltInApprovalBinding(call.Kind == "builtin" ? tools.Client : tools.Server, call.Name, ToolCaller.Direct);
+            if (call.Server != HostedToolTurn.BuiltInServerLabel || binding is null || call.Binding is not null && call.Binding != binding
+                || call.Kind == "native-builtin" && call.Proof is null) throw Invalid();
+            return binding;
+        }
         McpToolDefinition? descriptor = null;
         if (call.Kind == "native" && tools.NativeMcp.Any(tool => tool.Extra?.GetValueOrDefault("server_label") is { ValueKind: JsonValueKind.String } label && label.ValueEquals(call.Server)))
             descriptor = McpResultReviews.FromNativeProviderApproval(tools.NativeMcp.Select(tool => tool.Extra).OfType<Dictionary<string, JsonElement>>(), call.Server, call.Name);
@@ -73,7 +87,7 @@ internal sealed class AgentExecutionApproval(string? scope, ToolApprovalSigner? 
             descriptor = await HostedToolTurn.FindMcpAsync(call.Kind == "local" ? tools.Client : tools.Server, call.Server, ToolCaller.Direct, ct);
         if (descriptor is null || !descriptor.Allows(ToolCaller.Direct) || descriptor.RequireApproval is McpApprovalPolicy.Never
             || call.Binding is not null && call.Binding != McpToolSession.EndpointBinding(descriptor.ServerUrl)) throw Invalid();
-        return descriptor;
+        return McpToolSession.EndpointBinding(descriptor.ServerUrl);
     }
 
     private string Scope(string? model) => scope is { } value && !string.IsNullOrWhiteSpace(model) ? $"agent-api-chat:{value}:{model}"

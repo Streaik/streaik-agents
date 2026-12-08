@@ -206,7 +206,7 @@ internal sealed class NativeGatewayChatClient(NativeGatewayProtocol protocol, Ht
         var outcome = observe is null ? await hosted!.InvokeAsync(call.Name, call.CallId, arguments, ct)
             : await hosted!.InvokeAsync(call.Name, call.CallId, arguments, observe, ct);
         if (outcome is McpCallOutcome.ApprovalRequired { Approval: var approval } && execution is not null)
-            return await execution.IssueAsync(target.Model.Id, new("local", approval.ServerLabel, approval.ToolName, approval.CallId), approval.Input, ct);
+            return await execution.IssueAsync(target.Model.Id, AgentExecutionApproval.Call.Local(approval), approval.Input, ct);
         if (outcome is not McpCallOutcome.Completed completed)
             throw new AgentRequestException("This MCP call requires approval before execution and was not dispatched.", "mcp_approval_required");
         List<AIContent> assistant = [];
@@ -295,13 +295,13 @@ internal sealed class NativeGatewayChatClient(NativeGatewayProtocol protocol, Ht
                     continue;
                 }
                 if (completed.Contains($"run_{id}")) continue;
-                var (call, args, approved, descriptor) = await execution.ReadDecisionAsync(target.Model.Id, decision, ct);
+                var (call, args, approved, binding) = await execution.ReadDecisionAsync(target.Model.Id, decision, ct);
                 RequireLocal(call);
                 var value = DeniedMcp;
                 if (approved)
                 {
                     if (hosted is null || await hosted.ResumeApprovedAsync(new(id, call.CallId, call.Server,
-                        McpToolSession.EndpointBinding(descriptor.ServerUrl), call.Name, ToolCaller.Direct, args), ct) is not McpCallOutcome.Completed done)
+                        binding, call.Name, ToolCaller.Direct, args), ct) is not McpCallOutcome.Completed done)
                         throw AgentExecutionApproval.Invalid();
                     value = done.Output;
                     if (value.GetRawText().Length > 512 * 1024) throw AgentExecutionApproval.Invalid();
@@ -316,7 +316,7 @@ internal sealed class NativeGatewayChatClient(NativeGatewayProtocol protocol, Ht
         void AddLocal(AgentExecutionApproval.Call call, JsonElement input, JsonElement output)
         {
             RequireLocal(call);
-            var name = HostedToolTurn.McpFunctionName("", call.Server, call.Name);
+            var name = call.LocalFunction;
             history.Add(new(ChatRole.Assistant, [new FunctionCallContent(call.CallId, name, input.Deserialize<Dictionary<string, object?>>()!)]));
             history.Add(new(ChatRole.Tool, [new FunctionResultContent(call.CallId, HostedToolOutput.Text(output))]));
         }
@@ -324,7 +324,7 @@ internal sealed class NativeGatewayChatClient(NativeGatewayProtocol protocol, Ht
 
     private static void RequireLocal(AgentExecutionApproval.Call call)
     {
-        if (call.Kind != "local") throw NativeGatewayProtocol.Unsupported("Native MCP approval history requires the Responses transport.");
+        if (call.Kind is not ("local" or "builtin")) throw NativeGatewayProtocol.Unsupported("Native MCP approval history requires the Responses transport.");
     }
 
     private void Account(NativeRound result, ref UsageDetails? total)
