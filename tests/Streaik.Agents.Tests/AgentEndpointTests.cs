@@ -453,9 +453,9 @@ public sealed class AgentEndpointTests
         Assert.Equal("v1", Assert.Single(chat.Headers.GetValues("x-vercel-ai-ui-message-stream")));
         var events = Events(await chat.Content.ReadAsStringAsync(), out var done);
         Assert.True(done);
-        Assert.Equal(new[] { "start", "text-start", "text-delta", "text-delta", "text-end", "finish" }, events.Select(EventType));
-        var textId = events[1].GetProperty("id").GetString();
-        Assert.All(events.Skip(2).Take(3), part => Assert.Equal(textId, part.GetProperty("id").GetString()));
+        Assert.Equal(new[] { "start", "start-step", "text-start", "text-delta", "text-delta", "text-end", "finish-step", "finish" }, events.Select(EventType));
+        var textId = events[2].GetProperty("id").GetString();
+        Assert.All(events.Skip(3).Take(3), part => Assert.Equal(textId, part.GetProperty("id").GetString()));
         Assert.Equal("Hello there", string.Concat(events.Where(e => EventType(e) == "text-delta").Select(e => e.GetProperty("delta").GetString())));
 
         using var responses = await host.Client.SendAsync(responseRequest);

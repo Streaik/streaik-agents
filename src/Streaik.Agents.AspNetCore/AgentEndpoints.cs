@@ -171,7 +171,7 @@ public static class AgentEndpoints
             var primary = targets[0];
             var model = participants.Count == 1 ? primary.Definition.Name! : input.Workflow.Type;
             if (standard) protocolOutput = new(context.Response, protocol, model, ct, accounting, clock, started, input.IncludeUsage);
-            else output = new(context.Response, model, ui, ct, accounting, clock, started, input.Browser?.Signer);
+            else output = new(context.Response, model, ui, ct, accounting, clock, started, input.Browser?.Signer, input.UiContinuationId);
             if (!input.Stream && participants.Count == 1 && exchange is null)
             {
                 var result = await runtime.RunResolvedAsync(primary, input.Messages, input.Options, ct, input.Mcp, accounting, standard);

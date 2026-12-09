@@ -13,7 +13,7 @@ using Streaik.Vercel.Security;
 namespace Streaik.Agents.AspNetCore;
 
 internal sealed class AgentOutput(HttpResponse response, string name, bool ui, CancellationToken cancellationToken,
-    AgentRunAccounting accounting, TimeProvider clock, long? started, ToolApprovalSigner? signer = null)
+    AgentRunAccounting accounting, TimeProvider clock, long? started, ToolApprovalSigner? signer, string? uiContinuationId)
 {
     private readonly string _id = $"resp_{Guid.NewGuid():N}";
     private readonly string _messageId = $"msg_{Guid.NewGuid():N}";
@@ -57,7 +57,8 @@ internal sealed class AgentOutput(HttpResponse response, string name, bool ui, C
         if (ui)
         {
             response.Headers["x-vercel-ai-ui-message-stream"] = "v1";
-            await EventAsync(new { type = "start", messageId = _messageId });
+            await EventAsync(new { type = "start", messageId = uiContinuationId ?? _messageId });
+            await EventAsync(new StartStepUIPart());
         }
         else await EventAsync(new ResponseCreated { Response = Snapshot("in_progress"), SequenceNumber = _sequence++ });
     }
@@ -119,6 +120,7 @@ internal sealed class AgentOutput(HttpResponse response, string name, bool ui, C
         if (ui)
         {
             if (_text.Length != 0) await EventAsync(new TextEndUIMessageStreamPart { Id = _messageId });
+            await EventAsync(new { type = "finish-step" });
             var (usage, cost) = accounting.Snapshot();
             await EventAsync(new FinishUIPart
             {

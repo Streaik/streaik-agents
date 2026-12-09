@@ -2,6 +2,7 @@ using System.IO.Compression;
 using System.Net;
 using System.Net.Http.Headers;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using Streaik.Tools;
 
 namespace Streaik.Agents.Tests;
@@ -293,6 +294,101 @@ public sealed class AgentSkillTests
         }
     }
 
+    [Fact]
+    public async Task Chat_continues_one_reply_across_browser_tool_rounds_with_an_inline_skill()
+    {
+        await using var host = await TestAgentHost.StartAsync();
+        var round = 0;
+        host.Gateway.Respond = call => ++round switch
+        {
+            1 => ToolCall(call, 1, "activate_skill", new { skill_id = "planning" }),
+            2 => ToolCall(call, 2, "browser_lookup", new { query = "first" }),
+            3 => ToolCall(call, 3, "browser_lookup", new { query = "second" }),
+            _ => GatewayFixture.Text(call, "Finished using both results.")
+        };
+        var body = JsonSerializer.SerializeToNode(new
+        {
+            agent = new { name = "Mixed", model = new { id = "openai/test" }, tools = new[]
+            {
+                new { type = "skills", skills = new[] { Inline(Bundle("planning", "Plan.", InlineInstructions)) } }
+            } },
+            id = "mixed-tools",
+            tools = new[] { new { name = "browser_lookup", inputSchema = new { type = "object" } } },
+            messages = new[] { new { id = "u", role = "user", parts = new[] { new { type = "text", text = "Use the skill and look up two items." } } } }
+        })!;
+        var messages = body["messages"]!.AsArray();
+
+        async Task<JsonElement[]> Send()
+        {
+            using var request = TestAgentHost.Post(Chat, body, "answer-key");
+            using var response = await host.Client.SendAsync(request);
+            var wire = await response.Content.ReadAsStringAsync();
+            Assert.True(response.IsSuccessStatusCode, wire);
+            var frames = Frames(wire).ToArray();
+            Assert.Equal(new[] { "start", "start-step" }, frames.Take(2).Select(Type));
+            Assert.Equal(new[] { "finish-step", "finish" }, frames.TakeLast(2).Select(Type));
+            return frames;
+        }
+
+        static string? Type(JsonElement frame) => frame.GetProperty("type").GetString();
+        static string? Id(JsonElement[] frames) => frames[0].GetProperty("messageId").GetString();
+        static JsonNode BrowserResult(JsonElement[] frames, string callId, string output)
+        {
+            var approval = Assert.Single(frames, frame => Type(frame) == "tool-approval-request");
+            Assert.Equal(callId, approval.GetProperty("toolCallId").GetString());
+            var call = Assert.Single(frames, frame => Type(frame) == "tool-input-available" && frame.GetProperty("toolCallId").ValueEquals(callId));
+            Assert.False(call.GetProperty("providerExecuted").GetBoolean());
+            return new JsonObject
+            {
+                ["type"] = "dynamic-tool", ["toolCallId"] = callId, ["toolName"] = "browser_lookup", ["providerExecuted"] = false,
+                ["state"] = "output-available", ["input"] = JsonNode.Parse(call.GetProperty("input").GetRawText()), ["output"] = output,
+                ["approval"] = new JsonObject { ["id"] = approval.GetProperty("approvalId").GetString(),
+                    ["signature"] = approval.GetProperty("signature").GetString(), ["approved"] = true }
+            };
+        }
+
+        var first = await Send();
+        var replyId = Id(first);
+        Assert.False(string.IsNullOrEmpty(replyId));
+        AssertActivity(first[2], "tool-input-available", "call_1");
+        AssertActivity(first[3], "tool-output-available", "call_1");
+        var firstResult = BrowserResult(first, "call_2", "first value");
+        var parts = new JsonArray(new JsonObject { ["type"] = "step-start" }, firstResult);
+        messages.Add(new JsonObject { ["id"] = replyId, ["role"] = "assistant", ["parts"] = parts });
+
+        var second = await Send();
+        Assert.Equal(replyId, Id(second));
+        parts.Add(new JsonObject { ["type"] = "step-start" });
+        parts.Add(BrowserResult(second, "call_3", "second value"));
+        var third = await Send();
+        Assert.Equal(replyId, Id(third));
+        Assert.Contains(third, frame => Type(frame) == "text-delta" && frame.GetProperty("delta").ValueEquals("Finished using both results."));
+
+        var forwarded = host.Gateway.Calls.Last().Body.GetProperty("input").EnumerateArray()
+            .Where(item => item.GetProperty("type").GetString() is "function_call" or "function_call_output").ToArray();
+        Assert.Collection(forwarded,
+            item => AssertReplay(item, "function_call", "call_2"),
+            item => AssertReplay(item, "function_call_output", "call_2"),
+            item => AssertReplay(item, "function_call", "call_3"),
+            item => AssertReplay(item, "function_call_output", "call_3"));
+
+        messages.Add(new JsonObject { ["id"] = "duplicate", ["role"] = "assistant", ["parts"] = new JsonArray(firstResult.DeepClone()) });
+        using var duplicate = await host.Client.SendAsync(TestAgentHost.Post(Chat, body, "answer-key"));
+        Assert.Equal(HttpStatusCode.BadRequest, duplicate.StatusCode);
+        Assert.Equal(4, host.Gateway.Calls.Count);
+        messages.RemoveAt(messages.Count - 1);
+        parts.Add(new JsonObject { ["type"] = "step-start" });
+        parts.Add(new JsonObject { ["type"] = "text", ["text"] = "Finished using both results." });
+        messages.Add(JsonNode.Parse("""{"id":"u2","role":"user","parts":[{"type":"text","text":"What next?"}]}"""));
+        Assert.NotEqual(replyId, Id(await Send()));
+
+        static void AssertReplay(JsonElement item, string type, string id)
+        {
+            Assert.Equal(type, item.GetProperty("type").GetString());
+            Assert.Equal(id, item.GetProperty("call_id").GetString());
+        }
+    }
+
     [Theory]
     [InlineData(Chat, true, null)]
     [InlineData(Responses, false, "2")]
@@ -485,9 +581,11 @@ public sealed class AgentSkillTests
             metadata = new { gateway = new { cost = 0.001m } }
         }));
 
-    private static JsonElement[] ToolFrames(string wire) => wire.Split('\n')
+    private static IEnumerable<JsonElement> Frames(string wire) => wire.Split('\n')
         .Where(line => line.StartsWith("data: {", StringComparison.Ordinal))
-        .Select(line => JsonSerializer.Deserialize<JsonElement>(line[6..]))
+        .Select(line => JsonSerializer.Deserialize<JsonElement>(line[6..]));
+
+    private static JsonElement[] ToolFrames(string wire) => Frames(wire)
         .Where(frame => frame.GetProperty("type").GetString()!.StartsWith("tool-", StringComparison.Ordinal)).ToArray();
 
     private static void AssertActivity(JsonElement frame, string type, string callId)

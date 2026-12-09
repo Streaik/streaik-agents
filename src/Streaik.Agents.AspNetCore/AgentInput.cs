@@ -11,7 +11,7 @@ namespace Streaik.Agents.AspNetCore;
 
 internal sealed record AgentInput(IReadOnlyList<Agent> Agents, AgentWorkflow Workflow,
     IReadOnlyList<ChatMessage> Messages, bool Stream, ChatOptions? Options = null, AgentBrowserTools? Browser = null,
-    AgentMcpApprovals? Mcp = null, bool IncludeUsage = false)
+    AgentMcpApprovals? Mcp = null, bool IncludeUsage = false, string? UiContinuationId = null)
 {
     private static readonly JsonSerializerOptions WebJson = new(JsonSerializerDefaults.Web);
 
@@ -60,9 +60,12 @@ internal sealed record AgentInput(IReadOnlyList<Agent> Agents, AgentWorkflow Wor
         if (chat is not null)
         {
             var browser = new AgentBrowserTools(context, chat, agents);
-            return new AgentInput(agents, workflow, ValidateMessages(chat.Messages?.Select(message => MapUiMessage(message, browser, mcp,
-                ReferenceEquals(message, chat.Messages.LastOrDefault())))),
-                Stream: true, Options: browser.Options, Browser: browser, Mcp: mcp);
+            var last = chat.Messages?.LastOrDefault();
+            // UI Message Stream clients update a trailing assistant message in place when it is resumed.
+            var continuationId = last is { Role: Role.assistant, Id.Length: > 0 } ? last.Id : null;
+            return new AgentInput(agents, workflow, ValidateMessages(chat.Messages?.SelectMany(message => MapUiMessage(message, browser, mcp,
+                ReferenceEquals(message, last)))),
+                Stream: true, Options: browser.Options, Browser: browser, Mcp: mcp, UiContinuationId: continuationId);
         }
 
         var request = responses!;
@@ -144,7 +147,7 @@ internal sealed record AgentInput(IReadOnlyList<Agent> Agents, AgentWorkflow Wor
         return history;
     }
 
-    private static ChatMessage MapUiMessage(UIMessage? message, AgentBrowserTools browser, AgentMcpApprovals? mcp, bool active)
+    private static IEnumerable<ChatMessage> MapUiMessage(UIMessage? message, AgentBrowserTools browser, AgentMcpApprovals? mcp, bool active)
     {
         if (message?.Parts is null)
             throw new AgentRequestException("A chat message must include 'parts'.");
@@ -169,18 +172,24 @@ internal sealed record AgentInput(IReadOnlyList<Agent> Agents, AgentWorkflow Wor
             // followed by their results, not as alternating assistant/tool turns.
             content.AddRange(browserResults);
             browserResults.Clear();
-            if (part is TextUIPart { Text: { } text }) content.Add(new TextContent(text));
+            if (part?.Type == "step-start")
+            {
+                // The protocol adapters group calls and results within a message. Keep successive steps separate.
+                if (content.Count > 0) yield return new ChatMessage(role, content);
+                content = [];
+            }
+            else if (part is TextUIPart { Text: { } text }) content.Add(new TextContent(text));
             else if (part is ToolInvocationPart decision && AgentExecutionApproval.IsContinuation(decision) && mcp?.Execution is not null)
             {
                 if (active || Streaik.Vercel.Security.HostedToolContinuation.IsResult(decision)) content.Add(new AgentExecutionApproval.Decision(decision, message.Role));
             }
             else if (part is ToolInvocationPart review && AgentMcpApprovals.IsReview(review) && mcp is not null)
                 content.Add(mcp.Replay(message.Role, review));
-            else if (part?.Type != "step-start")
+            else
                 throw new AgentRequestException("Only text chat message parts are supported.");
         }
         content.AddRange(browserResults);
-        return new ChatMessage(role, content);
+        if (content.Count > 0) yield return new ChatMessage(role, content);
     }
 
     private static List<ChatMessage> MapResponseInput(ResponseInput? input, HashSet<string>? tools)
