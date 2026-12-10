@@ -1,0 +1,273 @@
+name: Agents CI, Azure deploy and Windows release
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: agents-ci-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  WINDOWS_ZIP: streaik-agents-windows-x64.zip
+
+jobs:
+  build:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout agents
+        uses: actions/checkout@v4
+        with:
+          path: streaik-agents
+
+      - name: Checkout Responses
+        uses: actions/checkout@v4
+        with:
+          repository: Streaik/streaik-responses
+          path: streaik-responses
+
+      - name: Checkout Vercel
+        uses: actions/checkout@v4
+        with:
+          repository: Streaik/streaik-vercel
+          path: streaik-vercel
+
+      - name: Checkout Chat Completions
+        uses: actions/checkout@v4
+        with:
+          repository: Streaik/streaik-chat-completions
+          path: streaik-chat-completions
+
+      - name: Checkout Messages
+        uses: actions/checkout@v4
+        with:
+          repository: Streaik/streaik-messages
+          path: streaik-messages
+
+      - name: Checkout Tools
+        uses: actions/checkout@v4
+        with:
+          repository: Streaik/streaik-tools
+          path: streaik-tools
+
+      - name: Checkout MCP servers
+        uses: actions/checkout@v4
+        with:
+          repository: Streaik/streaik-mcp-servers
+          path: streaik-mcp-servers
+
+      - name: Checkout Telemetry
+        uses: actions/checkout@v4
+        with:
+          repository: Streaik/streaik-telemetry
+          path: streaik-telemetry
+
+      - name: Setup .NET 11
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '11.0.x'
+
+      - name: Test agents
+        working-directory: streaik-agents
+        run: dotnet test tests/Streaik.Agents.Tests/Streaik.Agents.Tests.csproj -c Release
+
+      - name: Publish agents HeaderAuth
+        working-directory: streaik-agents
+        shell: pwsh
+        run: |
+          dotnet publish samples/Streaik.Agents.HeaderAuth/Streaik.Agents.HeaderAuth.csproj `
+            -c Release `
+            -r win-x64 `
+            --self-contained true `
+            -o artifacts/publish
+
+          if ($LASTEXITCODE -ne 0) {
+            throw 'Azure agents publish failed.'
+          }
+
+      - name: Publish standalone Windows agents
+        working-directory: streaik-agents
+        shell: pwsh
+        run: |
+          dotnet publish samples/Streaik.Agents.Windows/Streaik.Agents.Windows.csproj `
+            -c Release `
+            -p:PublishProfile=Standalone `
+            -o artifacts/windows
+
+          if ($LASTEXITCODE -ne 0) {
+            throw 'Standalone agents publish failed.'
+          }
+
+      - name: Smoke-test and package standalone Windows agents
+        working-directory: streaik-agents
+        shell: pwsh
+        run: |
+          $sample = 'samples/Streaik.Agents.Windows'
+          $executable = (Resolve-Path 'artifacts/windows/Streaik.Agents.Windows.exe').Path
+
+          try {
+            $global:LASTEXITCODE = 0
+
+            & "$sample/Test-Standalone.ps1" -Executable $executable
+
+            if ($LASTEXITCODE -ne 0) {
+              throw 'Standalone agents smoke test failed.'
+            }
+          }
+          finally {
+            $processes = Get-Process `
+              -Name 'Streaik.Agents.Windows' `
+              -ErrorAction SilentlyContinue |
+              Where-Object { $_.Path -eq $executable }
+
+            foreach ($process in $processes) {
+              if (-not $process.HasExited) {
+                Stop-Process -InputObject $process -Force
+
+                if (-not $process.WaitForExit(15000)) {
+                  throw 'Standalone agents process did not exit.'
+                }
+              }
+            }
+          }
+
+          Compress-Archive `
+            -LiteralPath $executable `
+            -DestinationPath "artifacts/$env:WINDOWS_ZIP" `
+            -Force
+
+      - name: Upload Azure agents package
+        uses: actions/upload-artifact@v4
+        with:
+          name: streaik-agents-win-x64
+          path: streaik-agents/artifacts/publish/
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload standalone Windows package
+        uses: actions/upload-artifact@v4
+        with:
+          name: agents-standalone-windows-x64
+          path: streaik-agents/artifacts/${{ env.WINDOWS_ZIP }}
+          if-no-files-found: error
+          retention-days: 14
+
+  deploy:
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    needs: build
+    runs-on: ubuntu-latest
+    environment: streaik-production
+
+    permissions:
+      contents: read
+      id-token: write
+
+    concurrency:
+      group: agents-azure-production
+      cancel-in-progress: false
+
+    steps:
+      - name: Check main HEAD
+        id: head
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          head=$(gh api "repos/$GH_REPO/git/ref/heads/main" --jq '.object.sha')
+
+          if [ "$head" = "$GITHUB_SHA" ]; then
+            echo "current=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "current=false" >> "$GITHUB_OUTPUT"
+            echo "Skipping a superseded main build."
+          fi
+
+      - name: Download Azure agents package
+        if: steps.head.outputs.current == 'true'
+        uses: actions/download-artifact@v4
+        with:
+          name: streaik-agents-win-x64
+          path: ./publish
+
+      - name: Azure login (OIDC)
+        if: steps.head.outputs.current == 'true'
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Deploy Azure Windows App Service
+        if: steps.head.outputs.current == 'true'
+        uses: azure/webapps-deploy@v3
+        with:
+          app-name: ${{ vars.AZURE_WEBAPP_NAME }}
+          package: ./publish
+
+  release:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: build
+    runs-on: windows-latest
+
+    permissions:
+      contents: write
+
+    concurrency:
+      group: windows-standalone-release
+      cancel-in-progress: false
+
+    steps:
+      - name: Download standalone Windows package
+        uses: actions/download-artifact@v4
+        with:
+          name: agents-standalone-windows-x64
+
+      - name: Refresh rolling Windows release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          $head = gh api "repos/$env:GH_REPO/git/ref/heads/main" --jq '.object.sha'
+
+          if ($LASTEXITCODE -ne 0) {
+            throw 'Could not read main HEAD.'
+          }
+
+          if ($head -ne $env:GITHUB_SHA) {
+            Write-Host 'Skipping a superseded main build.'
+            exit 0
+          }
+
+          gh release view latest 2>$null | Out-Null
+
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload latest $env:WINDOWS_ZIP --clobber
+          }
+          else {
+            gh release create latest $env:WINDOWS_ZIP `
+              --target $env:GITHUB_SHA `
+              --latest `
+              --title 'Windows latest' `
+              --notes 'Rolling standalone Windows x64 agents build from main.'
+          }
+
+          if ($LASTEXITCODE -ne 0) {
+            throw 'Could not publish the Windows release asset.'
+          }
+
+          gh api --method PATCH "repos/$env:GH_REPO/git/refs/tags/latest" `
+            -f "sha=$env:GITHUB_SHA" `
+            -F force=true | Out-Null
+
+          if ($LASTEXITCODE -ne 0) {
+            throw 'Could not move the rolling latest tag.'
+          }
