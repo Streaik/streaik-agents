@@ -12,7 +12,7 @@ namespace Streaik.Agents;
 internal sealed class ResponsesChatClient(HttpClient gateway, string agentId, AgentModel model, IReadOnlyDictionary<string, string>? headers,
     ChatOptions? defaults = null, AgentRunAccounting? accounting = null, HostedToolTurn? hosted = null,
     HostedToolDefinition[]? gatewayTools = null, ResponseToolDefinition[]? nativeTools = null, AgentMcpApprovals? approvals = null,
-    bool reportHostedActivity = false, bool standardProtocol = false) : IChatClient
+    bool reportHostedActivity = false, bool standardProtocol = false, WaitToolDefinition? wait = null) : IChatClient
 {
     private const int MaximumToolRounds = 12;
     private static readonly HashSet<string> ProtectedFields = new(StringComparer.OrdinalIgnoreCase)
@@ -27,6 +27,7 @@ internal sealed class ResponsesChatClient(HttpClient gateway, string agentId, Ag
     {
         var continuation = await BuildInputAsync(messages, cancellationToken);
         var input = continuation.Items;
+        await using var run = OpenAsyncRun(input, options, cancellationToken);
         ResponseResult result;
         List<AIContent> review;
         UsageDetails? usage = null;
@@ -38,6 +39,13 @@ internal sealed class ResponsesChatClient(HttpClient gateway, string agentId, Ag
             AccountFor(result, ref usage);
             continuation.Complete(result, approvals?.Execution, model.Id);
             review = await ReadApprovalsAsync(result, cancellationToken);
+            if (run is not null && IsAsyncRound(result, run))
+            {
+                if (review.Count != 0) throw AgentAsyncTools.Invalid("An async turn cannot hand off a live job to an approval continuation.");
+                if (await ContinueAsync(result, run, input, round, RoundOptions(options, round), null, cancellationToken) is { } approval)
+                { review.Add(approval); break; }
+                continue;
+            }
             if (IsOutputLimit(result) || review.Count > 0 || HostedCall(result, round, options) is not { } call) break;
             if (await InvokeHostedAsync(result, call, input, null, cancellationToken) is { } pending)
             {
@@ -64,6 +72,7 @@ internal sealed class ResponsesChatClient(HttpClient gateway, string agentId, Ag
     {
         var continuation = await BuildInputAsync(messages, cancellationToken);
         var input = continuation.Items;
+        await using var run = OpenAsyncRun(input, options, cancellationToken);
         UsageDetails? usage = null;
         foreach (var receipt in continuation.Receipts)
             yield return new ChatResponseUpdate { Role = ChatRole.Assistant, Contents = [receipt] };
@@ -120,7 +129,18 @@ internal sealed class ResponsesChatClient(HttpClient gateway, string agentId, Ag
             continuation.Receipts.Clear();
             var review = await ReadApprovalsAsync(result, cancellationToken);
             var pausedLocalCall = false;
-            if (!IsOutputLimit(result) && review.Count == 0 && HostedCall(result, round, options) is { } localCall)
+            if (run is not null && IsAsyncRound(result, run))
+            {
+                if (review.Count != 0) throw AgentAsyncTools.Invalid("An async turn cannot hand off a live job to an approval continuation.");
+                var activity = reportHostedActivity ? new List<HostedToolActivity>() : null;
+                var approval = await ContinueAsync(result, run, input, round, RoundOptions(options, round),
+                    activity is null ? null : value => { activity.Add(value); return Task.CompletedTask; }, cancellationToken);
+                foreach (var item in activity ?? []) yield return ActivityUpdate(item);
+                if (approval is null) continue;
+                review.Add(approval);
+                pausedLocalCall = true;
+            }
+            else if (!IsOutputLimit(result) && review.Count == 0 && HostedCall(result, round, options) is { } localCall)
             {
                 if (reportHostedActivity)
                 {
@@ -144,6 +164,10 @@ internal sealed class ResponsesChatClient(HttpClient gateway, string agentId, Ag
             };
             foreach (var call in calls) terminal.Contents.Add(call);
             foreach (var item in review) terminal.Contents.Add(item);
+            if (BrowserAsyncCapture.Enabled(options) && !IsOutputLimit(result) && review.Count == 0)
+                terminal.Contents.Add(new BrowserAsyncCapture(result.OutputItems
+                    .Where(item => item is not ResponseReasoningItem { EncryptedContent: null or "" })
+                    .Select(item => (object)JsonSerializer.SerializeToElement(item, ResponseJson.Default))));
             if (usage is not null) terminal.Contents.Add(new UsageContent(usage));
             yield return terminal;
             yield break;
@@ -172,6 +196,37 @@ internal sealed class ResponsesChatClient(HttpClient gateway, string agentId, Ag
         return calls[0];
     }
 
+    private AgentAsyncTools? OpenAsyncRun(List<ResponseInputItem> input, ChatOptions? options, CancellationToken ct)
+    {
+        if (wait is null || options?.ToolMode is NoneChatToolMode) return null;
+        var run = new AgentAsyncTools(false, wait.MaxWaitSeconds ?? 600, ct);
+        var previous = input.OfType<ResponseFunctionCallItem>().ToArray();
+        run.Reserve(previous.Select(call => call.CallId), previous);
+        return run;
+    }
+
+    private bool IsAsyncRound(ResponseResult result, AgentAsyncTools run) => run.Pending || result.OutputItems.OfType<ResponseFunctionCallItem>()
+        .Any(call => call.Name == run.WaitName || hosted?.Owns(call.Name) == true);
+
+    private async Task<AIContent?> ContinueAsync(ResponseResult result, AgentAsyncTools run, List<ResponseInputItem> input, int round,
+        ChatOptions? options, Func<HostedToolActivity, Task>? observe, CancellationToken ct)
+    {
+        var items = result.OutputItems.ToArray();
+        var calls = items.OfType<ResponseFunctionCallItem>().ToArray();
+        if (round >= MaximumToolRounds || IsOutputLimit(result) || items.Any(item => item is ResponseMcpApprovalRequestItem or ResponseCustomToolCallItem)
+            || options?.ToolMode is NoneChatToolMode || options?.ToolMode is RequiredChatToolMode { RequiredFunctionName: { } name }
+                && calls.Any(call => call.Name != name)) throw AgentAsyncTools.Invalid("This response cannot continue an async agent tool round.");
+        var step = await run.ProcessAsync(hosted, calls, observe);
+        if (step.Approval is { Approval: { } approval })
+            return await IssueLocalApprovalAsync(approval, ct, calls.Single());
+        if (!items.OfType<ResponseInputMessage>().Any(message => message.Role == ResponseRole.Assistant) && GetText(result) is { Length: > 0 } text)
+            input.Add(new ResponseInputMessage { Role = ResponseRole.Assistant, Content = new ResponseMessageContent([new OutputTextPart(text)]) });
+        input.AddRange(items.Where(item => item is ResponseInputMessage { Role: ResponseRole.Assistant } or ResponseFunctionCallItem
+            or ResponseReasoningItem { EncryptedContent.Length: > 0 } or ResponseToolSearchCallItem or ResponseToolSearchOutputItem));
+        input.AddRange(step.Answers.Select(answer => new ResponseFunctionCallOutputItem { CallId = answer.Id, Output = answer.Text }));
+        return null;
+    }
+
     private async Task<AIContent?> InvokeHostedAsync(ResponseResult result, ResponseFunctionCallItem call, List<ResponseInputItem> input,
         Func<HostedToolActivity, Task>? observe, CancellationToken ct)
     {
@@ -179,10 +234,7 @@ internal sealed class ResponsesChatClient(HttpClient gateway, string agentId, Ag
         var outcome = observe is null
             ? await hosted!.InvokeAsync(call.Name, call.CallId, arguments.RootElement, ct)
             : await hosted!.InvokeAsync(call.Name, call.CallId, arguments.RootElement, observe, ct);
-        if (outcome is McpCallOutcome.ApprovalRequired { Approval: var approval } && approvals?.Execution is { } execution)
-            return await execution.IssueAsync(model.Id, AgentExecutionApproval.Call.Local(approval), approval.Input, ct);
-        if (outcome is McpCallOutcome.ApprovalRequired { Approval: var native } && approvals is not null && HostedToolTurn.IsBuiltInApproval(native.EndpointBinding))
-            return approvals.IssueNative(model.Id, native);
+        if (outcome is McpCallOutcome.ApprovalRequired { Approval: var approval }) return await IssueLocalApprovalAsync(approval, ct);
         if (outcome is not McpCallOutcome.Completed completed)
             throw new AgentRequestException("This MCP call requires approval before execution and was not dispatched.", "mcp_approval_required");
         // Replay the native assistant segment in provider order, not grouped by item type.
@@ -200,6 +252,19 @@ internal sealed class ResponsesChatClient(HttpClient gateway, string agentId, Ag
         if (input.RemoveAll(item => item is ResponseMcpApprovalResponseItem) > 0)
             input.AddRange(result.OutputItems.OfType<ResponseMcpCallItem>());
         return null;
+    }
+
+    private async Task<AIContent> IssueLocalApprovalAsync(McpExecutionApproval approval, CancellationToken ct, ResponseFunctionCallItem? original = null)
+    {
+        if (approvals?.Execution is { } execution)
+        {
+            var call = AgentExecutionApproval.Call.Local(approval);
+            if (original?.Async == true) call = call with { AsyncArguments = original.Arguments };
+            return await execution.IssueAsync(model.Id, call, approval.Input, ct);
+        }
+        if (original?.Async != true && approvals is not null && HostedToolTurn.IsBuiltInApproval(approval.EndpointBinding))
+            return approvals.IssueNative(model.Id, approval);
+        throw new AgentRequestException("This call requires approval before execution and was not dispatched.", "mcp_approval_required");
     }
 
     private async IAsyncEnumerable<AIContent> InvokeWithActivityAsync(ResponseResult result, ResponseFunctionCallItem call,
@@ -293,6 +358,11 @@ internal sealed class ResponsesChatClient(HttpClient gateway, string agentId, Ag
             .Where(decision => Streaik.Vercel.Security.HostedToolContinuation.IsResult(decision.Part)).Select(decision => decision.Part.ToolCallId).ToHashSet(StringComparer.Ordinal);
         foreach (var message in history)
         {
+            if (message.Contents.OfType<BrowserResponsesReplay>().SingleOrDefault() is { } replay)
+            {
+                continuation.Items.AddRange(replay.Read(model.Id));
+                continue;
+            }
             if (standardProtocol && hosted is not null && message.Contents.OfType<FunctionCallContent>().Any(call => hosted.Owns(call.Name)))
                 throw new AgentRequestException("Caller tool history cannot represent an agent-hosted tool.", "invalid_agent_tool");
             foreach (var item in MapMessage(message))
@@ -373,7 +443,8 @@ internal sealed class ResponsesChatClient(HttpClient gateway, string agentId, Ag
     private static readonly JsonElement DeniedHosted = JsonSerializer.SerializeToElement("The user declined to run the hosted tool.");
     private static void AddLocal(List<ResponseInputItem> items, AgentExecutionApproval.Call call, JsonElement input, JsonElement output)
     {
-        items.Add(new ResponseFunctionCallItem { CallId = call.CallId, Name = call.LocalFunction, Arguments = input.GetRawText() });
+        items.Add(new ResponseFunctionCallItem { CallId = call.CallId, Name = call.LocalFunction,
+            Arguments = call.AsyncArguments ?? input.GetRawText(), Async = call.AsyncArguments is not null ? true : null });
         items.Add(new ResponseFunctionCallOutputItem { CallId = call.CallId, Output = HostedToolOutput.Text(output) });
     }
 
@@ -388,6 +459,9 @@ internal sealed class ResponsesChatClient(HttpClient gateway, string agentId, Ag
     private ResponseRequest CreateRequest(IEnumerable<ResponseInputItem> input, ChatOptions? options, bool stream, Continuation continuation)
     {
         var enableTools = options?.ToolMode is not NoneChatToolMode;
+        var browserWait = BrowserAsyncCapture.Enabled(options);
+        if (browserWait && AgentRuntime.GetProvider(model) != "openai")
+            throw AgentAsyncTools.Invalid("Browser Wait on this agent transport requires OpenAI Responses.");
         var tools = enableTools ? options?.Tools?.OfType<AIFunctionDeclaration>().Select(FunctionTool).ToList() : null;
         if (enableTools && hosted is not null)
         {
@@ -397,8 +471,18 @@ internal sealed class ResponsesChatClient(HttpClient gateway, string agentId, Ag
                     throw new AgentRequestException("A function name collides with an agent-hosted tool.", "invalid_agent_tool");
                 var declaration = FunctionTool(tool.Name, tool.Description, tool.InputSchema);
                 if (tool.DeferLoading is { } deferred) declaration.Extra!["defer_loading"] = JsonSerializer.SerializeToElement(deferred);
+                if (wait is not null && tool.Async) AgentAsyncTools.EnableResponses(declaration);
                 (tools ??= []).Add(declaration);
             }
+        }
+        if (enableTools && wait is not null)
+        {
+            const string name = WaitToolDefinition.OpenAIName;
+            if (tools?.Any(tool => tool.Extra?.GetValueOrDefault("name") is { ValueKind: JsonValueKind.String } field && field.ValueEquals(name)) == true)
+                throw AgentAsyncTools.Invalid("The Wait name conflicts with a declared tool.");
+            var declaration = FunctionTool(name, "Wait for selected pending tasks. Their results arrive on the original calls before this status.", AgentAsyncTools.WaitSchema);
+            declaration.Extra!["strict"] = JsonSerializer.SerializeToElement(true);
+            (tools ??= []).Add(declaration);
         }
         if (enableTools && gatewayTools is { Length: > 0 })
         {
@@ -428,6 +512,8 @@ internal sealed class ResponsesChatClient(HttpClient gateway, string agentId, Ag
                 (tools ??= []).Add(tool);
             }
         }
+        if ((browserWait || wait is not null) && tools?.Any(tool => tool.Type is not "function") == true)
+            throw AgentAsyncTools.Invalid("Wait cannot be combined with provider-native tools on this agent route.");
         var request = new ResponseRequest
         {
             Model = model.Id,
@@ -459,6 +545,13 @@ internal sealed class ResponsesChatClient(HttpClient gateway, string agentId, Ag
             Stream = stream,
             Store = false
         };
+        if (enableTools && (wait is not null || browserWait))
+        {
+            var configuredInclude = model.ProviderMetadata?.GetValueOrDefault("include");
+            request.Include = [.. (configuredInclude is { ValueKind: JsonValueKind.Array } include
+                ? include.EnumerateArray().Where(value => value.ValueKind == JsonValueKind.String).Select(value => value.GetString()!) : [])
+                .Append("reasoning.encrypted_content").Distinct(StringComparer.Ordinal)];
+        }
         if (continuation.Proofs.Count != 0)
             (request.AdditionalProperties ??= [])[AgentExecutionApproval.ProofsKey] = JsonSerializer.SerializeToElement(continuation.Proofs, ResponseJson.Default);
         if (continuation.History.Count != 0)
@@ -472,7 +565,7 @@ internal sealed class ResponsesChatClient(HttpClient gateway, string agentId, Ag
         foreach (var (name, value) in metadata)
         {
             if (anthropic && name == "tools" && enableTools) native[name] = value;
-            else if (ProtectedFields.Contains(name)) continue;
+            else if (ProtectedFields.Contains(name) || (wait is not null || browserWait) && name is ("multi_agent" or "multiAgent")) continue;
             else if (!anthropic || name is "max_output_tokens" or "temperature" or "top_p" or "reasoning" or "parallel_tool_calls") fields[name] = value;
             else if (name != "max_tokens") native[name] = value;
         }
@@ -520,7 +613,13 @@ internal sealed class ResponsesChatClient(HttpClient gateway, string agentId, Ag
         foreach (var native in message.Contents.OfType<NativeResponseContent>()) yield return native.Item;
     }
 
-    private static ResponseToolDefinition FunctionTool(AIFunctionDeclaration tool) => FunctionTool(tool.Name, tool.Description, tool.JsonSchema);
+    private static ResponseToolDefinition FunctionTool(AIFunctionDeclaration tool)
+    {
+        var declaration = FunctionTool(tool.Name, tool.Description, tool.JsonSchema);
+        if (tool is BrowserFunction { Async: true }) AgentAsyncTools.EnableResponses(declaration);
+        if (tool is BrowserFunction { Wait: true }) declaration.Extra!["strict"] = JsonSerializer.SerializeToElement(true);
+        return declaration;
+    }
 
     private static ResponseToolDefinition FunctionTool(string name, string? description, JsonElement schema) => new()
     {

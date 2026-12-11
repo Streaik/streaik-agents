@@ -23,6 +23,7 @@ internal sealed class AgentChatRequest : AgentSelection
     [JsonPropertyName(WorkflowMetadataField)]
     public WorkflowMetadata? WorkflowMetadata { get; init; }
     public string? Id { get; init; }
+    public bool ClientAsync { get; init; }
     public Tool[]? Tools { get; init; }
     public required UIMessage[] Messages { get; init; }
 }

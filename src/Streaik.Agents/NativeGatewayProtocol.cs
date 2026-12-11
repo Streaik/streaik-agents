@@ -19,7 +19,8 @@ internal sealed class AgentGatewayHttpException(HttpStatusCode status, string? d
 internal sealed record NativeFunction(string Name, string? Description, JsonElement Schema, bool? DeferLoading = null);
 internal sealed record NativeCall(string? Id, string? Name, string? Arguments);
 internal sealed record NativeRequest(AgentModel Model, List<ChatMessage> History, string? Instructions, ChatOptions? Options,
-    IReadOnlyList<NativeFunction> Tools, IReadOnlyList<NativeFunction> GatewayTools, ChatToolMode? ToolMode, bool? Parallel, bool Stream);
+    IReadOnlyList<NativeFunction> Tools, IReadOnlyList<NativeFunction> GatewayTools, ChatToolMode? ToolMode, bool? Parallel, bool Stream,
+    int? NativeWaitSeconds = null);
 
 internal sealed class NativeRound
 {
@@ -27,6 +28,7 @@ internal sealed class NativeRound
     public string? Model { get; set; }
     public string Text { get; set; } = string.Empty;
     public ChatFinishReason? Finish { get; set; }
+    public string? StopReason { get; set; }
     public List<NativeCall> Calls { get; } = [];
     public ResponseUsage? Usage { get; set; }
     public JsonElement Gateway { get; set; }
@@ -65,7 +67,8 @@ internal abstract class NativeGatewayProtocol
         if (Route == MessagesGatewayProtocol.Path && AgentRuntime.GetProvider(input.Model) == "anthropic"
             && input.Model.Id is { } id && id != "anthropic/agent" && !id.StartsWith("anthropic/agent/", StringComparison.Ordinal)
             && !request.Headers.Contains("anthropic-version") && !gateway.DefaultRequestHeaders.Contains("anthropic-version"))
-            request.Headers.Add("anthropic-version", "2023-06-01");
+            request.Headers.Add("anthropic-version", input.NativeWaitSeconds is not null || input.GatewayTools.Any(tool => tool.Name == "wait")
+                ? "2026-10-21" : "2023-06-01");
         return request;
     }
 

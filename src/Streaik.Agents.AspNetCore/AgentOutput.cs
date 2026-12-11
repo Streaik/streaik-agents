@@ -67,6 +67,8 @@ internal sealed class AgentOutput(HttpResponse response, string name, bool ui, C
     {
         foreach (var part in update.Contents)
         {
+            if (ui && part is BrowserAsyncCapture captured)
+                await EventAsync(new MessageMetadataUIPart { MessageMetadata = new() { [BrowserAsyncCapture.CaptureKey] = captured.Value } });
             if (ui && part is HostedToolActivityContent hosted)
                 await EventAsync<UIMessagePart>(hosted.Activity switch
                 {

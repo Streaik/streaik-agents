@@ -278,7 +278,89 @@ public sealed class AgentEndpointTests
         return part;
     }
 
-    private sealed class InventoryMcp(Action invoke) : HttpMessageHandler
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Agent_owned_Wait_runs_a_slow_tool_across_provider_rounds(bool messages)
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var executions = 0;
+        await using var host = await TestAgentHost.StartAsync(azure: true, mcp: new HostedToolAccess(
+            (_, _, _, _) => ValueTask.FromResult<McpEndpointAccess?>(new() { AllowUnreviewedResults = true, ToolNames = new HashSet<string> { "lookup" } }),
+            CreateMcpHandler: _ => new InventoryMcp(() => { Interlocked.Increment(ref executions); started.TrySetResult(); }, ct => release.Task.WaitAsync(ct))));
+        var request = JsonNode.Parse("""
+            {"id":"async-agent","agent":{"name":"Inventory","model":{"id":"openai/gpt-6-astra"},"tools":[
+             {"type":"wait","execution":"client","max_wait_seconds":2},
+             {"type":"mcp","execution":"client","async":true,"server_label":"inventory","server_url":"https://inventory.example.test/mcp","require_approval":"never"}]},
+             "messages":[{"id":"u","role":"user","parts":[{"type":"text","text":"Check inventory."}]}]}
+            """)!.AsObject();
+        if (messages)
+        {
+            request["agent"]!["transport"] = "v1/messages";
+            request["agent"]!["model"]!["id"] = "anthropic/claude-opus-5-5";
+        }
+        var round = 0;
+        host.Gateway.RespondAsync = async (call, ct) =>
+        {
+            if (call.Body.ValueKind != JsonValueKind.Object) return GatewayFixture.Reply("""{"object":"list","data":[]}""");
+            var tools = call.Body.GetProperty("tools").EnumerateArray().ToArray();
+            var lookup = Assert.Single(tools, tool => tool.GetProperty("name").ValueEquals(HostedToolTurn.McpFunctionName("", "inventory", "lookup")));
+            var name = lookup.GetProperty("name").GetString()!;
+            var waitName = messages ? "wait" : "wait_for_tasks";
+            var wait = Assert.Single(tools, tool => tool.GetProperty("name").ValueEquals(waitName));
+            var history = call.Body.GetProperty(messages ? "messages" : "input");
+            if (messages)
+            {
+                Assert.Equal("wait_20261101", wait.GetProperty("type").GetString());
+                Assert.Equal("2026-10-21", call.Headers["anthropic-version"]);
+                Assert.False(lookup.TryGetProperty("async", out _));
+            }
+            else
+            {
+                Assert.True(lookup.GetProperty("async").GetBoolean());
+                Assert.Contains("task_handle", lookup.GetProperty("parameters").GetRawText());
+                Assert.False(wait.TryGetProperty("async", out _));
+                Assert.False(call.Body.GetProperty("store").GetBoolean());
+            }
+            switch (++round)
+            {
+                case 1:
+                    return messages ? GatewayFixture.Native(call, tool: name, id: "toolu_find", arguments: "{}", includeReplay: true)
+                        : GatewayFixture.Complete(call, [new { type = "function_call", call_id = "call_find", name, arguments = "{\"task_handle\":\"inventory_1\"}", @async = true }]);
+                case 2:
+                    await started.Task.WaitAsync(ct);
+                    Assert.False(release.Task.IsCompleted);
+                    Assert.DoesNotContain("inventory result", history.GetRawText());
+                    if (messages)
+                    {
+                        Assert.Contains("private-signature", history.GetRawText());
+                        Assert.Equal("running", history.EnumerateArray().Last().GetProperty("content")[0].GetProperty("status").GetString());
+                    }
+                    release.TrySetResult();
+                    return messages ? GatewayFixture.Native(call, tool: waitName, id: "toolu_wait", arguments: "{\"timeout_seconds\":2}")
+                        : GatewayFixture.Complete(call, [new { type = "function_call", call_id = "call_wait", name = waitName, arguments = "{\"task_handles\":[\"inventory_1\"]}" }]);
+                default:
+                    Assert.Contains("inventory result", history.GetRawText());
+                    if (messages)
+                        Assert.Equal(new[] { "toolu_wait", "toolu_find" }, history.EnumerateArray().Last().GetProperty("content").EnumerateArray()
+                            .Select(block => block.GetProperty("tool_use_id").GetString()));
+                    else
+                        Assert.Equal(new[] { "call_find", "call_wait" }, history.EnumerateArray().Where(item => item.GetProperty("type").ValueEquals("function_call_output"))
+                            .Select(item => item.GetProperty("call_id").GetString()));
+                    return messages ? GatewayFixture.Native(call, text: "Inventory checked.") : GatewayFixture.Text(call, "Inventory checked.");
+            }
+        };
+        using var response = await host.Client.SendAsync(TestAgentHost.Post(Chat, request, TestAgentHost.Token("alice")), deadline.Token);
+        var body = await response.Content.ReadAsStringAsync(deadline.Token);
+        var text = string.Concat(Events(body, out _).Where(part => EventType(part) == "text-delta").Select(part => part.GetProperty("delta").GetString()));
+        Assert.True(text == "Inventory checked.", $"Round {round}: {body}");
+        Assert.Equal(3, round);
+        Assert.Equal(1, executions);
+    }
+
+    private sealed class InventoryMcp(Action invoke, Func<CancellationToken, Task>? wait = null) : HttpMessageHandler
     {
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
@@ -294,9 +376,79 @@ public sealed class AgentEndpointTests
                 "tools/call" => """{"content":[{"type":"text","text":"inventory result"}]}""",
                 _ => throw new InvalidOperationException("Unexpected MCP method.")
             };
-            if (method == "tools/call") invoke();
+            if (method == "tools/call")
+            {
+                invoke();
+                if (wait is not null) await wait(cancellationToken);
+            }
             return GatewayFixture.Reply($$"""{"jsonrpc":"2.0","id":{{id.GetRawText()}},"result":{{result}}}""");
         }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Browser_owned_Wait_preserves_signed_native_history_through_Agent_Chat(bool messages)
+    {
+        await using var host = await TestAgentHost.StartAsync();
+        const string id = "call_browser_lookup";
+        var model = messages ? "anthropic/claude-opus-5-5" : "openai/gpt-6-astra";
+        var args = messages ? "{}" : "{\"task_handle\":\"browser_1\"}";
+        var request = JsonNode.Parse("""
+            {"id":"browser-async","clientAsync":true,"agent":{"name":"Browser Lookup","model":{"id":"fixture"}},
+             "tools":[{"name":"lookup","async":true,"inputSchema":{"type":"object","properties":{}}},
+                      {"name":"wait_for_tasks","inputSchema":{"type":"object","properties":{}}}],
+             "messages":[{"id":"u","role":"user","parts":[{"type":"text","text":"Look it up."}]}]}
+            """)!.AsObject();
+        HttpRequestMessage Post()
+        {
+            var post = TestAgentHost.Post(Chat, request);
+            post.Headers.Add(messages ? "x-anthropic-key" : "x-openai-key", "fixture-key");
+            return post;
+        }
+        request["agent"]!["model"]!["id"] = model;
+        if (messages)
+        {
+            request["agent"]!["transport"] = "v1/messages";
+            request["tools"]![1]!["name"] = "wait";
+        }
+        host.Gateway.Respond = call => call.Body.ValueKind != JsonValueKind.Object ? GatewayFixture.Reply("""{"object":"list","data":[]}""")
+            : messages ? GatewayFixture.Native(call, tool: "lookup", id: id, arguments: args, includeReplay: true)
+            : GatewayFixture.Complete(call, [new { type = "function_call", call_id = id, name = "lookup", arguments = args, @async = true }]);
+        using var first = await host.Client.SendAsync(Post());
+        var firstBody = await first.Content.ReadAsStringAsync();
+        Assert.True(first.IsSuccessStatusCode, firstBody);
+        var events = Events(firstBody, out _);
+        var input = Assert.Single(events, part => EventType(part) == "tool-input-available");
+        var approval = Assert.Single(events, part => EventType(part) == "tool-approval-request");
+        var capture = Assert.Single(events, part => EventType(part) == "message-metadata").GetProperty("messageMetadata").GetProperty("streaikNativeAsyncTurn");
+        var part = HostedDecision(input, approval, approved: true);
+        var items = JsonNode.Parse(capture.GetProperty("items").GetRawText())!.AsArray();
+        JsonArray replay = messages ? new JsonArray(
+            new JsonObject { ["role"] = "assistant", ["content"] = items },
+            new JsonObject { ["role"] = "user", ["content"] = new JsonArray(new JsonObject
+                { ["type"] = "tool_result", ["tool_use_id"] = id, ["content"] = "Still running.", ["status"] = "running" }) }) : items;
+        request["messages"]!.AsArray().Add(new JsonObject
+        {
+            ["id"] = "a", ["role"] = "assistant", ["parts"] = new JsonArray(part),
+            ["metadata"] = new JsonObject { ["streaikNativeAsyncReplay"] = new JsonObject
+                { ["model"] = model, ["dialect"] = messages ? "messages" : "responses", ["items"] = replay } }
+        });
+        host.Gateway.Respond = call => call.Body.ValueKind != JsonValueKind.Object ? GatewayFixture.Reply("""{"object":"list","data":[]}""")
+            : messages ? GatewayFixture.Native(call, text: "Browser tool pending.") : GatewayFixture.Text(call, "Browser tool pending.");
+        var signature = part["approval"]!["signature"]!.GetValue<string>();
+        part["approval"]!["signature"] = "invalid";
+        using var rejected = await host.Client.SendAsync(Post());
+        Assert.False(rejected.IsSuccessStatusCode);
+        Assert.Single(host.Gateway.Calls, call => call.Body.ValueKind == JsonValueKind.Object);
+        part["approval"]!["signature"] = signature;
+        using var second = await host.Client.SendAsync(Post());
+        var secondBody = await second.Content.ReadAsStringAsync();
+        Assert.True(secondBody.Contains("Browser tool pending.", StringComparison.Ordinal), secondBody);
+        var history = host.Gateway.Calls.Last().Body.GetProperty(messages ? "messages" : "input").GetRawText();
+        Assert.Contains(id, history);
+        Assert.Contains(messages ? "\"status\":\"running\"" : "\"async\":true", history);
+        Assert.DoesNotContain("function_call_output", history);
     }
 
     [Theory]

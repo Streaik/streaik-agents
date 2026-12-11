@@ -21,6 +21,7 @@ internal sealed class NativeGatewayChatClient(NativeGatewayProtocol protocol, Ht
         CancellationToken cancellationToken = default)
     {
         var history = await BuildHistoryAsync(messages, cancellationToken);
+        await using var run = OpenAsyncRun(history.Messages, options, cancellationToken);
         UsageDetails? usage = null;
         for (var round = 0; ; round++)
         {
@@ -29,6 +30,12 @@ internal sealed class NativeGatewayChatClient(NativeGatewayProtocol protocol, Ht
             var result = await ReadRoundAsync(input, cancellationToken);
             var calls = ReadCalls(input, result, round);
             Account(result, ref usage);
+            if (run is not null && IsAsyncRound(run, calls))
+            {
+                if (await ContinueAsync(run, result, calls, input.History, round, null, cancellationToken) is not null)
+                    throw new AgentRequestException("This MCP call requires approval on a streaming UI route.", "mcp_approval_required");
+                continue;
+            }
             if (LocalCall(calls) is { } call)
             {
                 if (await InvokeAsync(result, call, input.History, null, cancellationToken) is not null)
@@ -49,6 +56,7 @@ internal sealed class NativeGatewayChatClient(NativeGatewayProtocol protocol, Ht
         ChatOptions? options = null, [EnumeratorCancellation] CancellationToken cancellationToken = default)
     {
         var history = await BuildHistoryAsync(messages, cancellationToken);
+        await using var run = OpenAsyncRun(history.Messages, options, cancellationToken);
         foreach (var receipt in history.Receipts) yield return Update(receipt);
         UsageDetails? usage = null;
         for (var round = 0; ; round++)
@@ -65,7 +73,16 @@ internal sealed class NativeGatewayChatClient(NativeGatewayProtocol protocol, Ht
             var calls = ReadCalls(input, result, round);
             Account(result, ref usage);
             List<AIContent> contents = [];
-            if (LocalCall(calls) is { } call)
+            if (run is not null && IsAsyncRound(run, calls))
+            {
+                var activity = reportHostedActivity ? new List<HostedToolActivity>() : null;
+                var approval = await ContinueAsync(run, result, calls, input.History, round,
+                    activity is null ? null : value => { activity.Add(value); return Task.CompletedTask; }, cancellationToken);
+                foreach (var item in activity ?? []) yield return Update(new HostedToolActivityContent(item));
+                if (approval is null) continue;
+                contents.Add(approval);
+            }
+            else if (LocalCall(calls) is { } call)
             {
                 if (reportHostedActivity)
                 {
@@ -79,6 +96,11 @@ internal sealed class NativeGatewayChatClient(NativeGatewayProtocol protocol, Ht
                 if (contents.Count == 0) continue;
             }
             else contents.AddRange(calls);
+            if (BrowserAsyncCapture.Enabled(options) && result.StopReason is "tool_use" or "end_turn")
+            {
+                var blocks = (result.Replay as MessagesGatewayProtocol.MessagesReplayContent)?.Blocks ?? [];
+                contents.Add(new BrowserAsyncCapture(blocks.Select(block => (object)JsonSerializer.SerializeToElement(block, Streaik.Messages.MessagesJson.Default)), result.StopReason));
+            }
             if (usage is not null) contents.Add(new UsageContent(usage));
             yield return new ChatResponseUpdate
             {
@@ -142,6 +164,13 @@ internal sealed class NativeGatewayChatClient(NativeGatewayProtocol protocol, Ht
         var mode = effective.ToolMode;
         List<NativeFunction> tools = [];
         List<NativeFunction> gatewayTools = [];
+        int? waitSeconds = null;
+        if (BrowserAsyncCapture.Enabled(effective))
+        {
+            if (protocol is not MessagesGatewayProtocol || AgentRuntime.GetProvider(target.Model) != "anthropic")
+                throw AgentAsyncTools.Invalid("Browser Wait on this agent transport requires Anthropic Messages.");
+            waitSeconds = 600;
+        }
         var instructions = effective.Instructions;
         if (mode is not NoneChatToolMode)
         {
@@ -157,6 +186,11 @@ internal sealed class NativeGatewayChatClient(NativeGatewayProtocol protocol, Ht
             // A named ordinary function choice excludes gateway-owned tools for that model round.
             if (mode is not RequiredChatToolMode { RequiredFunctionName: not null })
                 gatewayTools.AddRange(target.Tools.Server.Select(NativeGatewayProtocol.GatewayTool));
+            if (target.Tools.LocalWait is { } wait)
+            {
+                waitSeconds = wait.MaxWaitSeconds ?? 600;
+                tools.Add(new("wait", null, JsonSerializer.SerializeToElement(new { type = "object" })));
+            }
         }
         if (tools.Select(tool => tool.Name).Distinct(StringComparer.Ordinal).Count() != tools.Count)
             throw new AgentRequestException("A function name collides with an agent-hosted tool.", "invalid_agent_tool");
@@ -168,7 +202,7 @@ internal sealed class NativeGatewayChatClient(NativeGatewayProtocol protocol, Ht
             throw new AgentRequestException("Required tool choices must reference declared function tools.", "invalid_agent_tool");
         bool? parallel = tools.Count + gatewayTools.Count == 0 ? null
             : hosted is not null || gatewayTools.Count != 0 ? false : effective.AllowMultipleToolCalls;
-        return new(target.Model, history, instructions, effective, tools, gatewayTools, mode, parallel, stream);
+        return new(target.Model, history, instructions, effective, tools, gatewayTools, mode, parallel, stream, waitSeconds);
     }
 
     private List<FunctionCallContent> ReadCalls(NativeRequest input, NativeRound result, int round)
@@ -198,6 +232,45 @@ internal sealed class NativeGatewayChatClient(NativeGatewayProtocol protocol, Ht
     }
 
     private FunctionCallContent? LocalCall(List<FunctionCallContent> calls) => hosted is null ? null : calls.FirstOrDefault(call => hosted.Owns(call.Name));
+
+    private AgentAsyncTools? OpenAsyncRun(List<ChatMessage> history, ChatOptions? options, CancellationToken ct)
+    {
+        if (target.Tools.LocalWait is not { } wait || (options ?? defaults)?.ToolMode is NoneChatToolMode) return null;
+        var run = new AgentAsyncTools(true, wait.MaxWaitSeconds ?? 600, ct);
+        run.Reserve(history.SelectMany(message => message.Contents.OfType<FunctionCallContent>()).Select(call => call.CallId));
+        return run;
+    }
+
+    private bool IsAsyncRound(AgentAsyncTools run, List<FunctionCallContent> calls)
+        => run.Pending || calls.Any(call => call.Name == run.WaitName || hosted?.Owns(call.Name) == true);
+
+    private async Task<AgentExecutionApproval.Request?> ContinueAsync(AgentAsyncTools run, NativeRound result,
+        List<FunctionCallContent> calls, List<ChatMessage> history, int round, Func<HostedToolActivity, Task>? observe, CancellationToken ct)
+    {
+        var blocks = (result.Replay as MessagesGatewayProtocol.MessagesReplayContent)?.Blocks ?? [];
+        if (round >= MaximumToolRounds || result.StopReason is not ("end_turn" or "tool_use")
+            || blocks.Any(block => block.Type is not ("text" or "thinking" or "redacted_thinking" or "tool_use")
+                || block.Type == "tool_use" && block.Caller is not (null or { Type: "direct" })))
+            throw AgentAsyncTools.Invalid("This response cannot continue an async agent tool round.");
+        var batch = await run.ProcessAsync(hosted, calls.Select(call => new ResponseFunctionCallItem
+            { CallId = call.CallId, Name = call.Name, Arguments = JsonSerializer.Serialize(call.Arguments) }).ToArray(), observe);
+        if (batch.Approval is { Approval: { } approval })
+        {
+            if (execution is not null) return await execution.IssueAsync(target.Model.Id, AgentExecutionApproval.Call.Local(approval), approval.Input, ct);
+            throw new AgentRequestException("This MCP call requires approval and was not dispatched.", "mcp_approval_required");
+        }
+        if (blocks.Count != 0) history.Add(new(ChatRole.Assistant, [result.Replay!]));
+        else if (history.LastOrDefault() is { Role: var role } previous && role == ChatRole.Tool)
+        {
+            // The provider merges adjacent user turns. Replace a running result with its
+            // final answer when an empty assistant response was omitted between the two.
+            var final = batch.Answers.Select(answer => answer.Id).ToHashSet(StringComparer.Ordinal);
+            previous.Contents = previous.Contents.Where(part => part is not AgentAsyncResultContent { Answer: { Status: "running" } } running
+                || !final.Contains(running.Answer.Id)).ToList();
+        }
+        if (batch.Answers.Length != 0) history.Add(new(ChatRole.Tool, batch.Answers.Select(answer => (AIContent)new AgentAsyncResultContent(answer)).ToList()));
+        return null;
+    }
 
     private async Task<AgentExecutionApproval.Request?> InvokeAsync(NativeRound result, FunctionCallContent call, List<ChatMessage> history,
         Func<HostedToolActivity, Task>? observe, CancellationToken ct)
@@ -253,6 +326,11 @@ internal sealed class NativeGatewayChatClient(NativeGatewayProtocol protocol, Ht
             foreach (var item in message.Contents)
                 switch (item)
                 {
+                    case BrowserMessagesModel modelScope when !modelScope.Matches(target.Model.Id):
+                        throw AgentAsyncTools.Invalid("Async browser tool history belongs to another model.");
+                    case BrowserMessagesModel or MessagesGatewayProtocol.MessagesReplayContent or AgentAsyncResultContent:
+                        if (protocol is not MessagesGatewayProtocol) throw AgentAsyncTools.Invalid();
+                        break;
                     case FunctionCallContent call when hosted?.Owns(call.Name) == true:
                         throw new AgentRequestException("Caller tool history cannot represent an agent-hosted tool.", "invalid_agent_tool");
                     case TextContent or FunctionCallContent or FunctionResultContent or AgentExecutionApproval.Decision or HostedToolActivityContent or UsageContent:

@@ -7,6 +7,9 @@ namespace Streaik.Agents;
 
 internal sealed record AgentHostedTools(HostedToolDefinition[] Client, HostedToolDefinition[] Server, ResponseToolDefinition[] NativeMcp)
 {
+    internal WaitToolDefinition? LocalWait => Client.OfType<WaitToolDefinition>().SingleOrDefault();
+    internal bool HasWait => Client.Concat(Server).Any(tool => tool is WaitToolDefinition);
+
     internal static AgentHostedTools Read(Agent agent)
     {
         if (agent.AdditionalProperties?.Keys.Any(Agent.IsRemovedField) == true)
@@ -60,6 +63,13 @@ internal sealed record AgentHostedTools(HostedToolDefinition[] Client, HostedToo
         }
         if (client.Concat(server).OfType<SkillDiscoveryDefinition>().Count(tool => tool.Allows(ToolCaller.Direct)) > 1)
             throw new AgentRequestException("Configure Skill Discovery once for direct calls, at either client or server execution.", "invalid_agent_tool");
+        if (client.Concat(server).OfType<WaitToolDefinition>().Count() > 1)
+            throw new AgentRequestException("Configure Wait at only one execution location.", "invalid_agent_tool");
+        if (client.OfType<DeferredHostedToolDefinition>().Any(tool => tool.Async && tool.Allows(ToolCaller.Direct)) && !client.OfType<WaitToolDefinition>().Any()
+            || server.OfType<DeferredHostedToolDefinition>().Any(tool => tool.Async && tool.Allows(ToolCaller.Direct)) && !server.OfType<WaitToolDefinition>().Any())
+            throw new AgentRequestException("Async tools need Wait at the same execution location.", "invalid_agent_tool");
+        if (client.OfType<WaitToolDefinition>().Any() && (server.Count != 0 || native.Count != 0))
+            throw new AgentRequestException("Agent-executed Wait cannot be combined with gateway or provider MCP tools.", "invalid_agent_tool");
         return new(client.ToArray(), server.ToArray(), native.ToArray());
     }
 }
@@ -126,6 +136,10 @@ public sealed partial class AgentRuntime
 
     private async Task<HostedToolTurn?> OpenToolsAsync(AgentRunTarget target, CancellationToken ct, bool enforceBuiltInApprovals = false)
     {
+        if (target.Tools.HasWait && ((GetTransport(target.Definition), GetProvider(target.Model)) is not
+                ((Agent.DefaultTransport, "openai") or (MessagesGatewayProtocol.Path, "anthropic"))
+            || target.Model.Id is "anthropic/agent" || target.Model.Id?.StartsWith("anthropic/agent/", StringComparison.Ordinal) == true))
+            throw NativeGatewayProtocol.Unsupported("Wait requires native OpenAI Responses or Anthropic Messages.");
         if (target.Tools.Client.Length == 0) return null;
         try { return await HostedToolFailure.RunAsync(() => HostedToolTurn.CreateAsync(target.Tools.Client, ToolCaller.Direct, new(hostedAccess?.AuthorizeMcp,
             hostedAccess?.ResolveSkill ?? target.ResolveSkill, hostedAccess?.CreateMcpHandler,

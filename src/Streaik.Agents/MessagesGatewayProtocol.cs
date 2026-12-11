@@ -4,6 +4,7 @@ using System.Text.Json;
 using Microsoft.Extensions.AI;
 using Streaik.Messages;
 using Streaik.Responses;
+using Streaik.Tools;
 
 namespace Streaik.Agents;
 
@@ -36,11 +37,19 @@ internal sealed class MessagesGatewayProtocol(bool anthropic) : NativeGatewayPro
             }
             if (role == "tool")
             {
-                Append("user", message.Contents.OfType<FunctionResultContent>().Select(result => new MessageContentBlock
+                Append("user", message.Contents.Select(part => part switch
                 {
-                    Type = "tool_result", ToolUseId = result.CallId, Content = new MessagesContent(ResultText(result)),
-                    IsError = result.Exception is not null ? true : null
-                }));
+                    FunctionResultContent result => new MessageContentBlock
+                    {
+                        Type = "tool_result", ToolUseId = result.CallId, Content = new MessagesContent(ResultText(result)),
+                        IsError = result.Exception is not null ? true : null
+                    },
+                    AgentAsyncResultContent result => new MessageContentBlock
+                    {
+                        Type = "tool_result", ToolUseId = result.Answer.Id, Content = new MessagesContent(result.Answer.Text), Status = result.Answer.Status
+                    },
+                    _ => null
+                }).OfType<MessageContentBlock>());
                 continue;
             }
             var replay = message.Contents.OfType<MessagesReplayContent>().SingleOrDefault();
@@ -53,12 +62,17 @@ internal sealed class MessagesGatewayProtocol(bool anthropic) : NativeGatewayPro
             }).OfType<MessageContentBlock>().ToArray());
         }
         if (messages.Count == 0) throw new AgentRequestException("The Messages transport needs at least one user or assistant message.");
-        var localTools = input.Tools.Concat(input.GatewayTools).Select(tool => new MessageToolDefinition
-            { Name = tool.Name, Description = tool.Description, InputSchema = tool.Schema, DeferLoading = tool.DeferLoading }).ToList();
+        var localTools = input.Tools.Concat(input.GatewayTools).Select(tool => input.NativeWaitSeconds is { } seconds && tool.Name == "wait"
+            ? new MessageToolDefinition { Name = tool.Name, Type = WaitToolDefinition.AnthropicType, MaxWaitSeconds = seconds }
+            : new MessageToolDefinition { Name = tool.Name, Description = tool.Description, InputSchema = tool.Schema, DeferLoading = tool.DeferLoading }).ToList();
         if (input.ToolMode is NoneChatToolMode)
             fields.Remove("container"); // Skills can require code execution, which is disabled in this mode.
         if (fields.Remove("tools", out var configured) && input.ToolMode is not NoneChatToolMode)
+        {
+            if (input.NativeWaitSeconds is not null && configured is { ValueKind: JsonValueKind.Array } && configured.GetArrayLength() != 0)
+                throw AgentAsyncTools.Invalid("Wait cannot be combined with provider-native tools on this agent route.");
             MergeServerTools(fields, configured, localTools);
+        }
 
         var named = (input.ToolMode as RequiredChatToolMode)?.RequiredFunctionName;
         var parallel = input.Parallel ?? (fields.ContainsKey("tools") ? input.Options?.AllowMultipleToolCalls : null);
@@ -131,7 +145,7 @@ internal sealed class MessagesGatewayProtocol(bool anthropic) : NativeGatewayPro
         if (response.Role != "assistant" || response.Type != "message" || response.Content is null) throw InvalidReply();
         var round = new NativeRound
         {
-            Id = response.Id, Model = response.Model, Finish = Finish(response.StopReason), Usage = NormalizeUsage(response.Usage),
+            Id = response.Id, Model = response.Model, StopReason = response.StopReason, Finish = Finish(response.StopReason), Usage = NormalizeUsage(response.Usage),
             Gateway = response.Metadata?.GetValueOrDefault("gateway") ?? default,
             Text = string.Concat(response.Content.Where(block => block?.Type == "text").Select(block => block.Text))
         };
@@ -207,6 +221,7 @@ internal sealed class MessagesGatewayProtocol(bool anthropic) : NativeGatewayPro
                     if (part.Delta?.StopReason is { } reason)
                     {
                         if (round.Finish is not null) throw InvalidReply();
+                        round.StopReason = reason;
                         round.Finish = Finish(reason);
                     }
                     break;
@@ -227,7 +242,7 @@ internal sealed class MessagesGatewayProtocol(bool anthropic) : NativeGatewayPro
             round.Calls.Add(new(block.Id, block.Name, block.Input?.GetRawText()));
         // Same-run local continuations replay the actual assistant blocks (including signed thinking),
         // not a reconstructed plaintext approximation. Never surface these through a public endpoint.
-        if (round.Calls.Count != 0)
+        if (blocks.Count > 0)
             round.Replay = new MessagesReplayContent(blocks.Where(block => block.Type is not "thinking" || !string.IsNullOrEmpty(block.Signature)).ToArray());
     }
 
@@ -273,7 +288,7 @@ internal sealed class MessagesGatewayProtocol(bool anthropic) : NativeGatewayPro
 
     private static MessageContentBlock Text(string text) => new() { Type = "text", Text = text };
 
-    private sealed class MessagesReplayContent(IReadOnlyList<MessageContentBlock> blocks) : AIContent
+    internal sealed class MessagesReplayContent(IReadOnlyList<MessageContentBlock> blocks) : AIContent
     {
         public IReadOnlyList<MessageContentBlock> Blocks { get; } = blocks;
     }

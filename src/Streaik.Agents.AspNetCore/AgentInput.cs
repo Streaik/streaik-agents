@@ -151,6 +151,11 @@ internal sealed record AgentInput(IReadOnlyList<Agent> Agents, AgentWorkflow Wor
     {
         if (message?.Parts is null)
             throw new AgentRequestException("A chat message must include 'parts'.");
+        if (browser.ReadAsyncReplay(message) is { } native)
+        {
+            foreach (var entry in native) yield return entry;
+            yield break;
+        }
         var role = message.Role switch
         {
             Role.assistant => ChatRole.Assistant,

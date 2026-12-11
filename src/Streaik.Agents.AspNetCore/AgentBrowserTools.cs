@@ -9,7 +9,7 @@ using Streaik.Vercel.Security;
 
 namespace Streaik.Agents.AspNetCore;
 
-internal sealed class AgentBrowserTools
+internal sealed partial class AgentBrowserTools
 {
     private static readonly JsonSerializerOptions Json = JsonSerializerOptions.Web;
     private readonly Dictionary<string, BrowserFunction> declarations = new(StringComparer.Ordinal);
@@ -19,8 +19,25 @@ internal sealed class AgentBrowserTools
 
     public AgentBrowserTools(HttpContext context, AgentChatRequest request, IReadOnlyList<Agent> agents)
     {
+        if (request.ClientAsync)
+        {
+            if (agents.Count != 1 || request.WorkflowType is not null) throw InvalidAsyncHistory();
+            var agent = agents[0];
+            var hosted = AgentHostedTools.Read(agent);
+            if (hosted.HasWait || hosted.Client.Length != 0 || hosted.Server.Length != 0 || hosted.NativeMcp.Length != 0)
+                throw new AgentRequestException("Browser Wait must be the only tool executor in an async agent turn.");
+            dialect = AgentRuntime.GetTransport(agent) switch
+            {
+                Agent.DefaultTransport => "responses",
+                MessagesGatewayProtocol.Path => "messages",
+                _ => throw InvalidAsyncHistory()
+            };
+        }
         if (request.Tools is not { Length: > 0 } && !(request.Messages?.Any(message => message?.Parts?.OfType<ToolInvocationPart>().Any() == true) ?? false))
+        {
+            if (dialect is not null) throw InvalidAsyncHistory();
             return;
+        }
         if (agents.Count != 1) throw new AgentRequestException("Browser tools are supported only in single-agent chat.");
         if (request.Id is not { Length: > 0 and <= 256 }) throw new AgentRequestException("Browser tools require a conversation ID.");
         if (request.Tools is { Length: > 128 }) throw new AgentRequestException("Too many browser tool declarations.");
@@ -39,9 +56,13 @@ internal sealed class AgentBrowserTools
                 throw new AgentRequestException("Invalid browser function name or schema.");
             if (tool.InputSchema.AdditionalProperties?.Keys.Any(HostedToolsJson.IsHostedKind) == true)
                 throw new AgentRequestException("Configure hosted tools in the agent definition, not in the browser tool list.");
-            if (!declarations.TryAdd(name, new(name, tool.Description, JsonSerializer.SerializeToElement(tool.InputSchema, Json))))
+            var wait = dialect is not null && name == WaitName;
+            if (wait && tool.Async) throw InvalidAsyncHistory();
+            var schema = wait && dialect == "responses" ? AgentAsyncTools.WaitSchema : JsonSerializer.SerializeToElement(tool.InputSchema, Json);
+            if (!declarations.TryAdd(name, new(name, tool.Description, schema, dialect is not null && tool.Async, wait)))
                 throw new AgentRequestException("Duplicate browser function name.");
         }
+        if (dialect is not null && !declarations.ContainsKey(WaitName)) throw InvalidAsyncHistory();
         try
         {
             Signer?.ValidateIncoming((request.Messages ?? []).Where(message => message?.Parts is not null).Select(message => new UIMessage

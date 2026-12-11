@@ -93,13 +93,14 @@ public sealed partial class AgentRuntime(HttpClient gateway, HostedToolAccess? h
         AgentMcpApprovals? approvals = null, bool reportHostedActivity = false, bool standardProtocol = false, string? agentId = null)
     {
         var definition = target.Definition;
+        var transport = GetTransport(definition);
         if (!standardProtocol && approvals is not null && GetTransport(definition) != Agent.DefaultTransport &&
             target.Tools.Server.OfType<ApprovableHostedToolDefinition>().Any(tool => tool.RequireApproval is not McpApprovalPolicy.Never))
             throw NativeGatewayProtocol.Unsupported("Approval-enabled gateway tools require the Responses transport. Use 'never' to run them without a prompt.");
-        IChatClient client = GetTransport(definition) switch
+        IChatClient client = transport switch
         {
             Agent.DefaultTransport => new ResponsesChatClient(gateway, definition.Name!, target.Model, target.Headers, defaults, accounting,
-                turn, target.Tools.Server, target.Tools.NativeMcp, approvals, reportHostedActivity, standardProtocol),
+                turn, target.Tools.Server, target.Tools.NativeMcp, approvals, reportHostedActivity, standardProtocol, target.Tools.LocalWait),
             MessagesGatewayProtocol.Path => new NativeGatewayChatClient(new MessagesGatewayProtocol(GetProvider(target.Model) == "anthropic"), gateway, target, defaults,
                 accounting, turn, approvals?.Execution, reportHostedActivity),
             ChatCompletionsGatewayProtocol.Path => new NativeGatewayChatClient(new ChatCompletionsGatewayProtocol(), gateway, target, defaults,

@@ -11,7 +11,8 @@ internal sealed class AgentExecutionApproval(string? scope, ToolApprovalSigner? 
 {
     internal const string ProofsKey = "streaik_mcp_approvals";
     internal const string HistoryKey = "streaik_mcp_history";
-    internal sealed record Call(string Kind, string Server, string Name, string CallId, string? Arguments = null, string? Proof = null, string? Binding = null)
+    internal sealed record Call(string Kind, string Server, string Name, string CallId, string? Arguments = null, string? Proof = null, string? Binding = null,
+        string? AsyncArguments = null)
     {
         internal static Call Local(McpExecutionApproval approval) => HostedToolTurn.IsBuiltInApproval(approval.EndpointBinding)
             ? new("builtin", approval.ServerLabel, approval.ToolName, approval.CallId, Binding: approval.EndpointBinding)
