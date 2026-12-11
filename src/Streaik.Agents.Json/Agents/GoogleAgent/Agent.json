@@ -135,7 +135,7 @@
     }
   ],
   "transcription": {
-    "id": "google/gemini-3.5-transcribe-live"
+    "id": "google/gemini-transcribe-live-1"
   },
   "speech": {
     "model": {
