@@ -17,6 +17,7 @@ internal sealed record AgentHostedTools(HostedToolDefinition[] Client, HostedToo
             throw new AgentRequestException("Configure MCP, skills, and plugins in 'tools', not as top-level agent properties.", "invalid_agent_tool");
         List<HostedToolDefinition> client = [], server = [];
         List<ResponseToolDefinition> native = [];
+        ResourceReadDefinition? resources = null;
         foreach (var tool in agent.Tools ?? [])
         {
             if (tool.ValueKind != JsonValueKind.Object || !tool.TryGetProperty("type", out var type) || type.ValueKind != JsonValueKind.String)
@@ -29,6 +30,12 @@ internal sealed record AgentHostedTools(HostedToolDefinition[] Client, HostedToo
                 Dictionary<string, JsonElement> fields = new(StringComparer.Ordinal);
                 foreach (var field in tool.EnumerateObject())
                     if (!fields.TryAdd(field.Name, field.Value)) throw new JsonException("Duplicate hosted tool property.");
+                if (kind == ResourceReadDefinition.Kind)
+                {
+                    if (resources is not null) throw new JsonException("Configure Read resources once per agent.");
+                    resources = (ResourceReadDefinition)HostedToolsJson.Parse(tool);
+                    continue;
+                }
                 if (kind == "mcp")
                 {
                     // These old switches no longer control execution. Namespace is browser presentation metadata.
@@ -66,12 +73,20 @@ internal sealed record AgentHostedTools(HostedToolDefinition[] Client, HostedToo
             throw new AgentRequestException("Configure Skill Discovery once for direct calls, at either client or server execution.", "invalid_agent_tool");
         if (client.Concat(server).OfType<WaitToolDefinition>().Count() > 1)
             throw new AgentRequestException("Configure Wait at only one execution location.", "invalid_agent_tool");
-        if (client.OfType<DeferredHostedToolDefinition>().Any(tool => tool.Async && tool.Allows(ToolCaller.Direct)) && !client.OfType<WaitToolDefinition>().Any()
-            || server.OfType<DeferredHostedToolDefinition>().Any(tool => tool.Async && tool.Allows(ToolCaller.Direct)) && !server.OfType<WaitToolDefinition>().Any())
+        if (NeedsWait(client, "client") || NeedsWait(server, "server"))
             throw new AgentRequestException("Async tools need Wait at the same execution location.", "invalid_agent_tool");
         if (client.OfType<WaitToolDefinition>().Any() && (server.Count != 0 || native.Count != 0))
             throw new AgentRequestException("Agent-executed Wait cannot be combined with gateway or provider MCP tools.", "invalid_agent_tool");
+        if (resources is not null)
+        {
+            if (client.Any(tool => tool is McpToolDefinition or PluginsToolDefinition or ResourceSearchDefinition)) client.Add(resources);
+            if (server.Any(tool => tool is McpToolDefinition or PluginsToolDefinition or ResourceSearchDefinition)) server.Add(resources);
+        }
         return new(client.ToArray(), server.ToArray(), native.ToArray());
+
+        bool NeedsWait(List<HostedToolDefinition> tools, string execution) => !tools.OfType<WaitToolDefinition>().Any() &&
+            tools.OfType<DeferredHostedToolDefinition>().Any(tool => tool.Async && tool.Allows(ToolCaller.Direct) &&
+                (tool is not ResourceSearchDefinition || resources?.AllowsResources(execution) != false));
     }
 }
 
@@ -83,14 +98,14 @@ public sealed partial class AgentRuntime
         .OfType<SkillsToolDefinition>().Where(tool => tool.Allows(ToolCaller.Direct)).SelectMany(tool => tool.Skills)
         .OfType<SkillReference>().Select(reference => SkillRoute(reference).Provider);
 
-    internal static IEnumerable<string> SearchModels(IEnumerable<HostedToolDefinition> tools) => tools
+    internal static IEnumerable<string> SearchModels(IEnumerable<HostedToolDefinition> tools, string execution = "server") => ResourceReadDefinition.ExecutableTools(tools, execution)
         .Select(tool => tool switch { ToolSearchDefinition search => search.Model, ResourceSearchDefinition search => search.Model,
             SkillDiscoveryDefinition discovery => discovery.Model, _ => null })
         .OfType<string>().Distinct(StringComparer.Ordinal);
 
     // The agent executes only direct tools locally. A delegated selector may also run in a gateway program.
     internal static IEnumerable<string> SearchModels(AgentHostedTools tools) =>
-        SearchModels(tools.Client.Where(tool => tool.Allows(ToolCaller.Direct)).Concat(tools.Server));
+        SearchModels(tools.Client.Where(tool => tool.Allows(ToolCaller.Direct)), "client").Concat(SearchModels(tools.Server)).Distinct(StringComparer.Ordinal);
 
     internal static IEnumerable<string> SearchProviders(Agent agent) =>
         SearchModels(AgentHostedTools.Read(agent)).Select(model => model[..model.IndexOf('/')]);
@@ -157,7 +172,7 @@ public sealed partial class AgentRuntime
                 return DownloadSkillAsync(path, ScopeHeaders(target.SkillCatalogHeaders, new(StringComparer.Ordinal) { provider }), token);
             })), ct,
             defaultSearchModel: target.Model.Id, resolveSearchModel: (model, token) => ResolveHostedSearchAsync(target, model, token),
-            enforceBuiltInApprovals: enforceBuiltInApprovals), ct); }
+            enforceBuiltInApprovals: enforceBuiltInApprovals, resourceExecution: "client"), ct); }
         catch (UnauthorizedAccessException) { throw new AgentRequestException("This agent is not authorized to use the configured MCP tools.", "agent_tool_not_authorized"); }
         catch (Exception error) when (error is InvalidDataException or JsonException)
         { throw new AgentRequestException("The agent tools include an invalid skill bundle or hosted configuration.", "invalid_agent_skill"); }

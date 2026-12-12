@@ -61,7 +61,7 @@ internal sealed class AgentExecutionApproval(string? scope, ToolApprovalSigner? 
         try
         {
             var result = wire.ReadResult<Receipt>(decision.Role, decision.Part, Scope(model));
-            _ = await BindingAsync(result.Receipt.Call, ct);
+            _ = await BindingAsync(result.Receipt.Call, ct, historical: true);
             return result;
         }
         catch (Exception error) when (error is InvalidDataException or JsonException or UnauthorizedAccessException or ToolApprovalSignatureException)
@@ -71,12 +71,16 @@ internal sealed class AgentExecutionApproval(string? scope, ToolApprovalSigner? 
     internal Request Complete(string? model, string id, JsonElement input, Receipt receipt, JsonElement output) =>
         new(wire.Complete(Scope(model), id, receipt.Call.Name, input, receipt, output));
 
-    private async Task<string> BindingAsync(Call call, CancellationToken ct)
+    private async Task<string> BindingAsync(Call call, CancellationToken ct, bool historical = false)
     {
         if (call is not { Server.Length: > 0 and <= 256, Name.Length: > 0 and <= 256, CallId.Length: > 0 and <= 256 }) throw Invalid();
         if (call.Kind is "builtin" or "native-builtin")
         {
-            var binding = HostedToolTurn.BuiltInApprovalBinding(call.Kind == "builtin" ? tools.Client : tools.Server, call.Name, ToolCaller.Direct);
+            var local = call.Kind == "builtin";
+            var descriptors = local ? tools.Client : tools.Server;
+            if (!historical && ResourceReadDefinition.IsResourceFunction(call.Name)
+                && !ResourceReadDefinition.AllowsResources(descriptors, local ? "client" : "server")) throw Invalid();
+            var binding = HostedToolTurn.BuiltInApprovalBinding(descriptors, call.Name, ToolCaller.Direct);
             if (call.Server != HostedToolTurn.BuiltInServerLabel || binding is null || call.Binding is not null && call.Binding != binding
                 || call.Kind == "native-builtin" && call.Proof is null) throw Invalid();
             return binding;

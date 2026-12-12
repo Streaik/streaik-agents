@@ -13,6 +13,29 @@ public sealed class AgentGatewayTransportTests
     private const string Key = "fixture-provider-secret";
 
     [Theory]
+    [InlineData("v1/responses")]
+    [InlineData(Messages)]
+    [InlineData(Completions)]
+    public async Task Resource_policy_is_delegated_with_gateway_mcp_without_requesting_the_dormant_search_key(string transport)
+    {
+        await using var host = await TestAgentHost.StartAsync();
+        host.Gateway.Respond = call => transport == "v1/responses" ? GatewayFixture.Text(call, "Done") : GatewayFixture.Native(call, text: "Done");
+        var request = Parse($$$$"""
+            {"agent":{"name":"Delegated","transport":"{{{{transport}}}}","model":{"id":"openai/test"},"tools":[
+                {"type":"mcp","execution":"server","server_label":"docs","server_url":"https://docs.example.test/mcp","require_approval":"never"},
+                {"type":"resource_search","execution":"server","model":"anthropic/selector","require_approval":"never"},
+                {"type":"resource_read","execution":"client"}]},"messages":[{"role":"user","content":"Hello"}]}
+            """);
+        using var response = await host.Client.SendAsync(TestAgentHost.Post("/" + Completions, request, Key));
+        Assert.True(response.IsSuccessStatusCode, await response.Content.ReadAsStringAsync());
+        var tools = Assert.Single(host.Gateway.Calls).Body.GetProperty("tools").EnumerateArray().ToArray();
+        var last = transport == Completions ? tools[^1].GetProperty("function") : tools[^1];
+        var definition = transport == "v1/responses" ? HostedToolsJson.ParseNamed(last, ResourceReadDefinition.Kind) :
+            HostedToolsJson.ParseNamedOptions(ResourceReadDefinition.Kind, last.GetProperty(transport == Messages ? "input_schema" : "parameters").GetProperty(ResourceReadDefinition.Kind));
+        Assert.Equal("client", Assert.IsType<ResourceReadDefinition>(definition).Execution);
+    }
+
+    [Theory]
     [InlineData("client", false)]
     [InlineData("server", true)]
     public async Task Only_hosted_date_time_is_delegated_to_the_gateway(string execution, bool hosted)

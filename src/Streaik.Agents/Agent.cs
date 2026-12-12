@@ -1,5 +1,6 @@
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using Streaik.Tools;
 
 namespace Streaik.Agents;
 
@@ -7,6 +8,7 @@ public sealed class Agent
 {
     internal const string DefaultTransport = "v1/responses";
     private AgentModel? _model;
+    private IReadOnlyList<JsonElement>? _tools;
 
     [JsonPropertyName("name")]
     public string? Name { get; init; }
@@ -47,7 +49,7 @@ public sealed class Agent
 
     [JsonPropertyName("tools")]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
-    public IReadOnlyList<JsonElement>? Tools { get; init; }
+    public IReadOnlyList<JsonElement>? Tools { get => _tools; init => _tools = value; }
 
     [JsonPropertyName("icons")]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
@@ -77,6 +79,18 @@ public sealed class Agent
 
     internal static bool IsRemovedField(string name) => name.Equals("mcpServers", StringComparison.OrdinalIgnoreCase)
         || name.Equals("skills", StringComparison.OrdinalIgnoreCase) || name.Equals("plugins", StringComparison.OrdinalIgnoreCase);
+
+    // The prospective resource policy is checked before execution, not bound into completed tool receipts.
+    internal Agent ForToolReplay()
+    {
+        if (Tools is null) return this;
+        var tools = Tools.Where(tool => tool.ValueKind != JsonValueKind.Object || !tool.TryGetProperty("type", out var type) ||
+            type.ValueKind != JsonValueKind.String || !type.ValueEquals(ResourceReadDefinition.Kind)).ToArray();
+        if (tools.Length == Tools.Count) return this;
+        var target = (Agent)MemberwiseClone();
+        target._tools = tools.Length == 0 ? null : tools;
+        return target;
+    }
 
     // Preserve the logical agent for existing host credential resolvers, but identify the current provider.
     internal Agent ForModel(AgentModel model)

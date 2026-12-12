@@ -45,10 +45,11 @@ internal sealed record AgentInput(IReadOnlyList<Agent> Agents, AgentWorkflow Wor
         if (agents.Count == 1)
         {
             var subject = McpResultReviews.Subject(context.User);
-            var scope = subject is null ? null : Hash(new { subject, agent = agents[0] });
+            var replayAgent = agents[0].ForToolReplay();
+            var scope = subject is null ? null : Hash(new { subject, agent = replayAgent });
             var reviewScope = scope is not null && chat?.Id is { Length: > 0 and <= 256 } id ? Hash(new { scope, id }) : null;
             var services = context.RequestServices;
-            var chatScope = chat?.Id is { Length: > 0 and <= 256 } chatId ? Hash(new { subject, chatId, agent = agents[0] }) : null;
+            var chatScope = chat?.Id is { Length: > 0 and <= 256 } chatId ? Hash(new { subject, chatId, agent = replayAgent }) : null;
             var signing = services.GetService<AgentToolApprovalSigning>();
             if (signing is not null && context.User.Identity?.IsAuthenticated == true && subject is null)
                 throw new AgentRequestException("Tool approval signing is unavailable for this caller.");

@@ -47,7 +47,7 @@ internal sealed partial class AgentBrowserTools
             if (context.User.Identity?.IsAuthenticated == true && subject is null)
                 throw new AgentRequestException("Tool approval signing is unavailable for this caller.");
             Signer = new ToolApprovalSigner(signing.Secret, Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(
-                new { subject, request.Id, agent = agents[0] }, Json))));
+                new { subject, request.Id, agent = agents[0].ForToolReplay() }, Json))));
         }
         foreach (var tool in request.Tools ?? [])
         {

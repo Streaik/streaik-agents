@@ -268,6 +268,60 @@ public sealed class AgentEndpointTests
         Assert.Equal(approved ? 1 : 0, calls);
     }
 
+    [Theory]
+    [InlineData("""{"type":"resource_read","enabled":false}""")]
+    [InlineData("""{"type":"resource_read","execution":"server"}""")]
+    public async Task Resource_policy_keeps_signed_agent_history_but_cannot_resume_a_pending_read(string settings)
+    {
+        var reads = 0;
+        await using var host = await TestAgentHost.StartAsync(azure: true, mcp: new HostedToolAccess(
+            (_, _, _, _) => ValueTask.FromResult<McpEndpointAccess?>(new() { AllowResources = true, ToolNames = new HashSet<string> { "lookup" } }),
+            CreateMcpHandler: _ => new InventoryMcp(() => { }, resourceRead: () => reads++)));
+        host.Gateway.Respond = call => call.Body.ValueKind != JsonValueKind.Object ? GatewayFixture.Reply("""{"object":"list","data":[]}""") :
+            call.Body.GetProperty("input").GetRawText().Contains("Agent resource body", StringComparison.Ordinal)
+            ? GatewayFixture.Text(call, "done") : GatewayFixture.Complete(call, [new { type = "function_call", call_id = "call_read",
+                name = "read_resource", arguments = """{"server_label":"inventory","uri":"fixture://inventory"}""" }]);
+        var request = JsonNode.Parse("""
+            {"id":"resource-policy","agent":{"name":"Inventory","model":{"id":"openai/test"},"tools":[
+              {"type":"mcp","server_label":"inventory","server_url":"https://inventory.example.test/mcp"}, {"type":"resource_search"}]},
+             "messages":[{"id":"u","role":"user","parts":[{"type":"text","text":"Read inventory"}]}]}
+            """)!;
+        var tools = request["agent"]!["tools"]!.AsArray();
+        var policy = JsonNode.Parse(settings)!;
+        Task<HttpResponseMessage> Post() => host.Client.SendAsync(TestAgentHost.Post(Chat, request, TestAgentHost.Token("alice")));
+        using var first = await Post();
+        var wire = await first.Content.ReadAsStringAsync();
+        Assert.True(first.IsSuccessStatusCode, wire);
+        var events = Events(wire, out _);
+        var decision = HostedDecision(Assert.Single(events, part => EventType(part) == "tool-input-available"),
+            Assert.Single(events, part => EventType(part) == "tool-approval-request"), true);
+        var messages = request["messages"]!.AsArray();
+        messages.Add(new JsonObject { ["id"] = "a", ["role"] = "assistant", ["parts"] = new JsonArray(decision) });
+        tools.Add(policy);
+        using var blocked = await Post();
+        Assert.Contains("invalid MCP execution approval", await blocked.Content.ReadAsStringAsync());
+        Assert.Equal(0, reads);
+
+        tools.Remove(policy);
+        using var approved = await Post();
+        var completed = await approved.Content.ReadAsStringAsync();
+        Assert.Contains("done", completed);
+        var frames = Events(completed, out _);
+        var receipt = JsonNode.Parse(Assert.Single(frames, part => EventType(part) == "tool-input-available").GetRawText())!;
+        receipt["type"] = "dynamic-tool";
+        receipt["state"] = "output-available";
+        receipt["output"] = JsonNode.Parse(Assert.Single(frames, part => EventType(part) == "tool-output-available").GetProperty("output").GetRawText());
+        decision.Parent!.AsArray().Add(receipt);
+        messages.Add(JsonNode.Parse("""{"id":"u2","role":"user","parts":[{"type":"text","text":"Continue"}]}"""));
+        tools.Add(policy);
+        using var replayed = await Post();
+        Assert.Contains("done", await replayed.Content.ReadAsStringAsync());
+        var replay = host.Gateway.Calls.Last().Body;
+        Assert.Contains("Agent resource body", replay.GetProperty("input").GetRawText());
+        Assert.DoesNotContain("read_resource", replay.GetProperty("tools").GetRawText());
+        Assert.Equal(1, reads);
+    }
+
     private static JsonObject HostedDecision(JsonElement call, JsonElement approval, bool approved)
     {
         var part = JsonNode.Parse(call.GetRawText())!.AsObject();
@@ -360,7 +414,7 @@ public sealed class AgentEndpointTests
         Assert.Equal(1, executions);
     }
 
-    private sealed class InventoryMcp(Action invoke, Func<CancellationToken, Task>? wait = null) : HttpMessageHandler
+    private sealed class InventoryMcp(Action invoke, Func<CancellationToken, Task>? wait = null, Action? resourceRead = null) : HttpMessageHandler
     {
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
@@ -371,11 +425,14 @@ public sealed class AgentEndpointTests
             if (method == "server/discover") return GatewayFixture.Reply($$$"""{"jsonrpc":"2.0","id":{{{id.GetRawText()}}},"error":{"code":-32601,"message":"Unknown method"}}""");
             var result = method switch
             {
+                "initialize" when resourceRead is not null => """{"protocolVersion":"2025-06-18","capabilities":{"tools":{},"resources":{}},"serverInfo":{"name":"inventory","version":"1"}}""",
                 "initialize" => """{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"inventory","version":"1"}}""",
                 "tools/list" => """{"tools":[{"name":"lookup","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":true}},{"name":"update","inputSchema":{"type":"object"}}]}""",
                 "tools/call" => """{"content":[{"type":"text","text":"inventory result"}]}""",
+                "resources/read" when resourceRead is not null => """{"contents":[{"uri":"fixture://inventory","text":"Agent resource body"}]}""",
                 _ => throw new InvalidOperationException("Unexpected MCP method.")
             };
+            if (method == "resources/read") resourceRead!.Invoke();
             if (method == "tools/call")
             {
                 invoke();
