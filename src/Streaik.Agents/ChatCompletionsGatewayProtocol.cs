@@ -131,7 +131,7 @@ internal sealed class ChatCompletionsGatewayProtocol : NativeGatewayProtocol
             var calls = message.ToolCalls?.ToArray() ?? [];
             foreach (var tool in calls)
                 round.Calls.Add(tool is ChatCompletionMessageToolCall { Type: "function", Function: { } function } call
-                    ? new(call.Id, function.Name, function.Arguments) : throw InvalidReply());
+                    ? new(call.Id, function.Name, function.Arguments, call.AdditionalProperties?.GetValueOrDefault("provider_metadata") ?? default) : throw InvalidReply());
             if (calls.Length != 0)
             {
                 var fields = new Dictionary<string, JsonElement>(StringComparer.Ordinal);
@@ -163,7 +163,7 @@ internal sealed class ChatCompletionsGatewayProtocol : NativeGatewayProtocol
                     var calls = new List<ChatCompletionToolCall>();
                     foreach (var tool in tools.Values)
                     {
-                        var call = new NativeCall(tool.Id.ToString(), tool.Name.ToString(), tool.Arguments.ToString());
+                        var call = new NativeCall(tool.Id.ToString(), tool.Name.ToString(), tool.Arguments.ToString(), tool.Metadata);
                         round.Calls.Add(call);
                         calls.Add(new ChatCompletionMessageToolCall { Id = call.Id!, Function = new() { Name = call.Name!, Arguments = call.Arguments! } });
                     }
@@ -199,6 +199,8 @@ internal sealed class ChatCompletionsGatewayProtocol : NativeGatewayProtocol
                     tool.Id.Append(fragment.Id);
                     tool.Name.Append(fragment.Function?.Name);
                     tool.Arguments.Append(fragment.Function?.Arguments);
+                    if (fragment.AdditionalProperties?.GetValueOrDefault("provider_metadata") is { ValueKind: JsonValueKind.Object } callMetadata)
+                        tool.Metadata = callMetadata;
                 }
                 if (choice.FinishReason is { } reason) round.Finish = Finish(reason);
                 foreach (var key in ReasoningKeys)
@@ -247,5 +249,6 @@ internal sealed class ChatCompletionsGatewayProtocol : NativeGatewayProtocol
         public StringBuilder Id { get; } = new();
         public StringBuilder Name { get; } = new();
         public StringBuilder Arguments { get; } = new();
+        public JsonElement Metadata { get; set; }
     }
 }

@@ -143,7 +143,6 @@
     }
   },
   "mcpClient": {
-    "capabilities": {},
     "policy": {
       "readOnlyHint": true,
       "openWorldHint": true,

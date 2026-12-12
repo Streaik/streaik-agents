@@ -12,7 +12,7 @@ namespace Streaik.Agents;
 internal sealed class ResponsesChatClient(HttpClient gateway, string agentId, AgentModel model, IReadOnlyDictionary<string, string>? headers,
     ChatOptions? defaults = null, AgentRunAccounting? accounting = null, HostedToolTurn? hosted = null,
     HostedToolDefinition[]? gatewayTools = null, ResponseToolDefinition[]? nativeTools = null, AgentMcpApprovals? approvals = null,
-    bool reportHostedActivity = false, bool standardProtocol = false, WaitToolDefinition? wait = null) : IChatClient
+    bool reportHostedActivity = false, bool standardProtocol = false, WaitToolDefinition? wait = null, AgentMcpForms? forms = null) : IChatClient
 {
     private const int MaximumToolRounds = 12;
     private static readonly HashSet<string> ProtectedFields = new(StringComparer.OrdinalIgnoreCase)
@@ -25,7 +25,8 @@ internal sealed class ResponsesChatClient(HttpClient gateway, string agentId, Ag
     public async Task<ChatResponse> GetResponseAsync(IEnumerable<ChatMessage> messages, ChatOptions? options = null,
         CancellationToken cancellationToken = default)
     {
-        var continuation = await BuildInputAsync(messages, cancellationToken);
+        var resume = forms is null ? null : await forms.ResumeAsync(hosted, cancellationToken);
+        var continuation = resume is null ? await BuildInputAsync(messages, cancellationToken) : RestoreForm(resume);
         var input = continuation.Items;
         await using var run = OpenAsyncRun(input, options, cancellationToken);
         ResponseResult result;
@@ -33,10 +34,12 @@ internal sealed class ResponsesChatClient(HttpClient gateway, string agentId, Ag
         UsageDetails? usage = null;
         for (var round = 0; ; round++)
         {
-            result = await gateway.GetResponses(CreateRequest(input, RoundOptions(options, round), stream: false, continuation), providerId: null,
+            result = await gateway.GetResponses(CreateRequest(input, RoundOptions(options, round + (resume?.CallId is null ? 0 : 1)), stream: false, continuation), providerId: null,
                 relativeUrl: Agent.DefaultTransport, headers: headers, ct: cancellationToken);
             CheckResult(result);
             AccountFor(result, ref usage);
+            CheckGatewayForm(result, input);
+            RemoveGatewayFormReplay(input);
             continuation.Complete(result, approvals?.Execution, model.Id);
             review = await ReadApprovalsAsync(result, cancellationToken);
             if (run is not null && IsAsyncRound(result, run))
@@ -70,7 +73,8 @@ internal sealed class ResponsesChatClient(HttpClient gateway, string agentId, Ag
     public async IAsyncEnumerable<ChatResponseUpdate> GetStreamingResponseAsync(IEnumerable<ChatMessage> messages,
         ChatOptions? options = null, [EnumeratorCancellation] CancellationToken cancellationToken = default)
     {
-        var continuation = await BuildInputAsync(messages, cancellationToken);
+        var resume = forms is null ? null : await forms.ResumeAsync(hosted, cancellationToken);
+        var continuation = resume is null ? await BuildInputAsync(messages, cancellationToken) : RestoreForm(resume);
         var input = continuation.Items;
         await using var run = OpenAsyncRun(input, options, cancellationToken);
         UsageDetails? usage = null;
@@ -90,7 +94,7 @@ internal sealed class ResponsesChatClient(HttpClient gateway, string agentId, Ag
             var hasText = false;
             ResponseResult? result = null;
             HostedToolActivity? gatewayCall = null;
-            await foreach (var part in gateway.GetResponsesUpdates(CreateRequest(input, RoundOptions(options, round), stream: true, continuation),
+            await foreach (var part in gateway.GetResponsesUpdates(CreateRequest(input, RoundOptions(options, round + (resume?.CallId is null ? 0 : 1)), stream: true, continuation),
                 providerId: string.Empty, relativeUrl: Agent.DefaultTransport, headers: streamHeaders, ct: cancellationToken))
             {
                 if (part is ResponseOutputTextDelta { Delta.Length: > 0 } delta)
@@ -122,6 +126,8 @@ internal sealed class ResponsesChatClient(HttpClient gateway, string agentId, Ag
             if (result is null) throw new InvalidOperationException("The upstream stream closed without a terminal response.");
             CheckResult(result);
             AccountFor(result, ref usage);
+            CheckGatewayForm(result, input);
+            RemoveGatewayFormReplay(input);
             if (!hasText && GetText(result) is { Length: > 0 } text) yield return new ChatResponseUpdate(ChatRole.Assistant, text);
             continuation.Complete(result, approvals?.Execution, model.Id);
             foreach (var receipt in continuation.Receipts)
@@ -235,7 +241,7 @@ internal sealed class ResponsesChatClient(HttpClient gateway, string agentId, Ag
             ? await hosted!.InvokeAsync(call.Name, call.CallId, arguments.RootElement, ct)
             : await hosted!.InvokeAsync(call.Name, call.CallId, arguments.RootElement, observe, ct);
         if (outcome is McpCallOutcome.ApprovalRequired { Approval: var approval }) return await IssueLocalApprovalAsync(approval, ct);
-        if (outcome is not McpCallOutcome.Completed completed)
+        if (outcome is not (McpCallOutcome.Completed or McpCallOutcome.InputRequired))
             throw new AgentRequestException("This MCP call requires approval before execution and was not dispatched.", "mcp_approval_required");
         // Replay the native assistant segment in provider order, not grouped by item type.
         // Approval-bound MCP items are handled by Continuation.Complete and are not copied here.
@@ -248,10 +254,42 @@ internal sealed class ResponsesChatClient(HttpClient gateway, string agentId, Ag
             || openAI && item is (ResponseMcpListToolsItem { ServerLabel: not "streaik" }
                 or ResponseMcpCallItem { ApprovalRequestId: null, ServerLabel: not "streaik" })
             || ReferenceEquals(item, call) || item is ResponseFunctionCallItem function && function.CallId == call.CallId));
-        input.Add(new ResponseFunctionCallOutputItem { CallId = call.CallId, Output = HostedToolOutput.Text(completed.Output) });
         if (input.RemoveAll(item => item is ResponseMcpApprovalResponseItem) > 0)
             input.AddRange(result.OutputItems.OfType<ResponseMcpCallItem>());
+        if (outcome is McpCallOutcome.InputRequired pending) throw AgentMcpForms.PauseLocal(Snapshot(input), pending);
+        input.Add(new ResponseFunctionCallOutputItem { CallId = call.CallId, Output = HostedToolOutput.Text(((McpCallOutcome.Completed)outcome).Output) });
         return null;
+    }
+
+    private void CheckGatewayForm(ResponseResult result, List<ResponseInputItem> input)
+    {
+        var calls = result.OutputItems.OfType<ResponseFunctionCallItem>().ToArray();
+        if (!calls.Any(call => McpFormWire.IsId(call.CallId) || McpFormWire.IsReserved(call.Name))) return;
+        if (forms?.GatewayPause(calls.Select(call => AgentMcpForms.GatewayCall(call.CallId, call.Name, call.Arguments,
+                call.AdditionalProperties?.GetValueOrDefault("provider_metadata") ?? default)),
+            // The gateway checkpoint owns any approval that led to this form; never resubmit it.
+            () => Snapshot(input.Where(item => !IsGatewayFormReplay(item) && item is not (ResponseMcpApprovalRequestItem or ResponseMcpApprovalResponseItem)))) is { } pause) throw pause;
+        throw AgentMcpForms.Invalid();
+    }
+
+    private static bool IsGatewayFormReplay(ResponseInputItem item) => item switch
+    {
+        ResponseFunctionCallItem call => McpFormWire.IsId(call.CallId),
+        ResponseFunctionCallOutputItem result => McpFormWire.IsId(result.CallId),
+        _ => false
+    };
+
+    private static void RemoveGatewayFormReplay(List<ResponseInputItem> input) => input.RemoveAll(IsGatewayFormReplay);
+
+    private static JsonElement[] Snapshot(IEnumerable<ResponseInputItem> input) => input.Select(item => JsonSerializer.SerializeToElement(item, ResponseJson.Default)).ToArray();
+
+    private static Continuation RestoreForm(AgentMcpForms.Resume resume)
+    {
+        var continuation = new Continuation();
+        var values = resume.GatewayCalls is null ? resume.History : resume.Input(McpFormWire.Protocol.Responses);
+        continuation.Items.AddRange(values.Select(item => item.Deserialize<ResponseInputItem>(ResponseJson.Default) ?? throw AgentMcpForms.Invalid()));
+        if (resume.CallId is { } id) continuation.Items.Add(new ResponseFunctionCallOutputItem { CallId = id, Output = resume.Result! });
+        return continuation;
     }
 
     private async Task<AIContent> IssueLocalApprovalAsync(McpExecutionApproval approval, CancellationToken ct, ResponseFunctionCallItem? original = null)
@@ -377,7 +415,10 @@ internal sealed class ResponsesChatClient(HttpClient gateway, string agentId, Ag
                     var output = DeniedHosted;
                     if (reply.Approve == true)
                     {
-                        if (hosted is null || await hosted.ResumeApprovedAsync(local, ct) is not McpCallOutcome.Completed result)
+                        var outcome = hosted is null ? null : await hosted.ResumeApprovedAsync(local, ct);
+                        if (forms is not null && outcome is McpCallOutcome.InputRequired pendingForm)
+                            throw PauseApproved(continuation.Items, AgentExecutionApproval.Call.Local(local), local.Input, pendingForm);
+                        if (outcome is not McpCallOutcome.Completed result)
                             throw AgentExecutionApproval.Invalid();
                         output = result.Output;
                     }
@@ -426,8 +467,11 @@ internal sealed class ResponsesChatClient(HttpClient gateway, string agentId, Ag
                 var value = DeniedMcp;
                 if (approved)
                 {
-                    if (hosted is null || await hosted.ResumeApprovedAsync(new(id, pending.CallId, pending.Server,
-                        binding, pending.Name, ToolCaller.Direct, args), ct) is not McpCallOutcome.Completed done)
+                    var outcome = hosted is null ? null : await hosted.ResumeApprovedAsync(new(id, pending.CallId, pending.Server,
+                        binding, pending.Name, ToolCaller.Direct, args), ct);
+                    if (forms is not null && outcome is McpCallOutcome.InputRequired pendingForm)
+                        throw PauseApproved(continuation.Items, pending, args, pendingForm);
+                    if (outcome is not McpCallOutcome.Completed done)
                         throw AgentExecutionApproval.Invalid();
                     value = done.Output;
                     if (value.GetRawText().Length > 512 * 1024) throw new AgentRequestException("The MCP result is too large.", "mcp_approval_invalid");
@@ -443,10 +487,18 @@ internal sealed class ResponsesChatClient(HttpClient gateway, string agentId, Ag
     private static readonly JsonElement DeniedHosted = JsonSerializer.SerializeToElement("The user declined to run the hosted tool.");
     private static void AddLocal(List<ResponseInputItem> items, AgentExecutionApproval.Call call, JsonElement input, JsonElement output)
     {
-        items.Add(new ResponseFunctionCallItem { CallId = call.CallId, Name = call.LocalFunction,
-            Arguments = call.AsyncArguments ?? input.GetRawText(), Async = call.AsyncArguments is not null ? true : null });
+        items.Add(LocalInvocation(call, input));
         items.Add(new ResponseFunctionCallOutputItem { CallId = call.CallId, Output = HostedToolOutput.Text(output) });
     }
+
+    private static ResponseFunctionCallItem LocalInvocation(AgentExecutionApproval.Call call, JsonElement input) => new()
+    {
+        CallId = call.CallId, Name = call.LocalFunction, Arguments = call.AsyncArguments ?? input.GetRawText(),
+        Async = call.AsyncArguments is not null ? true : null
+    };
+
+    private static AgentMcpFormPause PauseApproved(List<ResponseInputItem> items, AgentExecutionApproval.Call call, JsonElement input,
+        McpCallOutcome.InputRequired pending) => AgentMcpForms.PauseLocal(Snapshot(items.Append(LocalInvocation(call, input))), pending);
 
     private static ChatOptions? RoundOptions(ChatOptions? options, int round)
     {

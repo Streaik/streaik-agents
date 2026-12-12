@@ -56,6 +56,8 @@ public static class AgentEndpoints
             : ErrorAsync(context, status, code, message);
         AgentInput input;
         JsonElement body;
+        McpFormWire.Request? formRequest;
+        string? formUiContinuation = null;
         WorkflowResumeRequest? resume = null;
         WorkflowContinuation? saved = null;
         try
@@ -66,7 +68,15 @@ public static class AgentEndpoints
                 return;
             }
             body = await context.Request.ReadFromJsonAsync<JsonElement>(ct);
+            var originalBody = body;
+            try { body = McpFormWire.ReadRequest(body, AgentFormExchange.Protocol(protocol), out formRequest); }
+            catch (JsonException) { throw AgentMcpForms.Invalid(); }
+            if (ui && formRequest?.HasFrontier == true && originalBody.TryGetProperty("messages", out var uiMessages)
+                && uiMessages.GetArrayLength() > 0 && uiMessages[uiMessages.GetArrayLength() - 1] is { ValueKind: JsonValueKind.Object } last
+                && last.TryGetProperty("id", out var id) && id.ValueKind == JsonValueKind.String)
+                formUiContinuation = id.GetString();
             if (standard) resume = AgentProtocolInput.ReadResume(body, protocol == AgentEndpointProtocol.ChatCompletions);
+            if (resume is not null && formRequest?.HasFrontier == true) throw AgentMcpForms.Invalid();
             if (resume is null)
                 input = standard ? await AgentProtocolInput.ParseAsync(body, catalog, protocol, ct)
                     : await AgentInput.ParseAsync(body, catalog, ui, context, ct);
@@ -84,7 +94,7 @@ public static class AgentEndpoints
         }
         catch (AgentRequestException error)
         {
-            await Error(error.Code == "agent_not_found" ? 404 : 400, error.Code, error.Message);
+            await Error(error.Code switch { "agent_not_found" => 404, "invalid_mcp_form_continuation" => 403, _ => 400 }, error.Code, error.Message);
             return;
         }
         catch (JsonException)
@@ -108,6 +118,9 @@ public static class AgentEndpoints
             long? started = input.Stream ? clock.GetTimestamp() : null;
             var credentials = context.RequestServices.GetService<IAgentGatewayHeaders>();
             var participants = input.Agents;
+            var interactiveForms = saved is null && participants.Count == 1 && AgentHostedTools.Read(participants[0]).HasForms;
+            if (formRequest?.HasFrontier == true && (!interactiveForms || input.Options?.ToolMode is NoneChatToolMode))
+                throw AgentMcpForms.Invalid();
             var router = saved is null && participants.Count > 1 ? input.Workflow.Router : null;
             var providers = (router is null ? participants : participants.Append(router)).SelectMany(AgentRuntime.PotentialProviders)
                 .Concat(participants.SelectMany(AgentRuntime.SkillProviders)).Concat(participants.SelectMany(AgentRuntime.SearchProviders));
@@ -163,18 +176,26 @@ public static class AgentEndpoints
             }
             else
             {
-                targets = await runtime.ResolveTargetsAsync(participants, input.Messages, HeadersFor, ct, accounting, SkillCatalogHeaders);
+                var formModel = interactiveForms && formRequest?.HasFrontier == true
+                    ? AgentFormExchange.ReadModel(context, formRequest) : null;
+                targets = formModel is null
+                    ? await runtime.ResolveTargetsAsync(participants, input.Messages, HeadersFor, ct, accounting, SkillCatalogHeaders)
+                    : [await runtime.CreateTargetAsync(participants[0], formModel, HeadersFor, SkillCatalogHeaders)];
                 if (standard && input.Agents.Count > 1 && input.Options?.Tools is { Count: > 0 } && input.Options.ToolMode is not NoneChatToolMode)
                     exchange = new();
             }
 
             var primary = targets[0];
             var model = participants.Count == 1 ? primary.Definition.Name! : input.Workflow.Type;
+            var forms = interactiveForms && formRequest is not null ? new AgentFormExchange(context, formRequest, body, primary) : null;
+            var formRun = forms is null ? null : await forms.OpenAsync(ct);
             if (standard) protocolOutput = new(context.Response, protocol, model, ct, accounting, clock, started, input.IncludeUsage);
-            else output = new(context.Response, model, ui, ct, accounting, clock, started, input.Browser?.Signer, input.UiContinuationId);
+            else output = new(context.Response, model, ui, ct, accounting, clock, started, input.Browser?.Signer, formUiContinuation ?? input.UiContinuationId);
+            try
+            {
             if (!input.Stream && participants.Count == 1 && exchange is null)
             {
-                var result = await runtime.RunResolvedAsync(primary, input.Messages, input.Options, ct, input.Mcp, accounting, standard);
+                var result = await runtime.RunResolvedAsync(primary, input.Messages, input.Options, ct, input.Mcp, accounting, standard, formRun);
                 if (protocolOutput is not null) await protocolOutput.WriteResultAsync(result);
                 else
                 {
@@ -190,7 +211,7 @@ public static class AgentEndpoints
             }
 
             var updates = participants.Count == 1 && exchange is null
-                ? runtime.StreamResolvedAsync(primary, input.Messages, input.Options, ct, input.Mcp, reportHostedActivity: ui, accounting: accounting, standardProtocol: standard)
+                ? runtime.StreamResolvedAsync(primary, input.Messages, input.Options, ct, input.Mcp, reportHostedActivity: ui, accounting: accounting, standardProtocol: standard, forms: formRun)
                 : runtime.RunWorkflowAsync(input.Workflow, targets, input.Messages.ToList(), input.Options, input.Stream, ct, accounting,
                     reportHostedActivity: ui, standardProtocol: standard, exchange: exchange);
             if (protocolOutput is not null && (!input.Stream || exchange is not null))
@@ -234,6 +255,9 @@ public static class AgentEndpoints
                 return;
             }
 
+            // A form pause is its own reply, not a suffix on a partially streamed provider message.
+            // Keep speculative updates only until we know whether this interactive run paused.
+            if (formRun is not null) updates = BufferFormTurnAsync(updates, ct);
             await using var stream = updates.GetAsyncEnumerator(ct);
             // Keep upstream connect/authorization failures as HTTP errors until an event is available.
             var more = await stream.MoveNextAsync();
@@ -247,11 +271,23 @@ public static class AgentEndpoints
             }
             if (protocolOutput is not null) await protocolOutput.CompleteAsync();
             else await output!.CompleteAsync();
+            }
+            catch (AgentMcpFormPause pause) when (forms is not null && !context.Response.HasStarted)
+            {
+                var calls = forms.Issue(pause);
+                if (ui)
+                {
+                    await output!.StartAsync();
+                    foreach (var call in calls) await output.WriteFormAsync(call);
+                    await output.CompleteAsync(inputRequired: true);
+                }
+                else await AgentFormExchange.WriteNativeAsync(context.Response, AgentFormExchange.Protocol(protocol), model, input.Stream, calls, ct);
+            }
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
         catch (AgentRequestException error) when (!context.Response.HasStarted)
         {
-            await Error(400, error.Code, error.Message);
+            await Error(error.Code == "invalid_mcp_form_continuation" ? 403 : 400, error.Code, error.Message);
         }
         catch (AgentGatewayAuthenticationException error) when (!context.Response.HasStarted)
         {
@@ -315,6 +351,14 @@ public static class AgentEndpoints
         not AggregateException when depth < 8 && error.InnerException is { } inner => FindUpstreamFailure(inner, depth + 1),
         _ => null
     };
+
+    private static async IAsyncEnumerable<AgentResponseUpdate> BufferFormTurnAsync(IAsyncEnumerable<AgentResponseUpdate> source,
+        [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken ct)
+    {
+        List<AgentResponseUpdate> frames = [];
+        await foreach (var frame in source.WithCancellation(ct)) frames.Add(frame);
+        foreach (var frame in frames) yield return frame;
+    }
 
     private static AgentRequestException InvalidContinuation() => new("The workflow continuation is invalid, expired, or already used.", "invalid_workflow_continuation");
 

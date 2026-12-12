@@ -63,6 +63,12 @@ internal sealed class AgentOutput(HttpResponse response, string name, bool ui, C
         else await EventAsync(new ResponseCreated { Response = Snapshot("in_progress"), SequenceNumber = _sequence++ });
     }
 
+    internal Task WriteFormAsync(McpFormWire.Call call) => EventAsync(new ToolCallPart
+    {
+        ToolCallId = call.Id, ToolName = McpFormContinuation.InputToolName, Input = call.Input,
+        Dynamic = true, ProviderExecuted = false, ProviderMetadata = call.Metadata
+    });
+
     public async Task WriteAsync(AgentResponseUpdate update)
     {
         foreach (var part in update.Contents)
@@ -117,7 +123,7 @@ internal sealed class AgentOutput(HttpResponse response, string name, bool ui, C
         Arguments = JsonSerializer.Serialize(call.Arguments ?? new Dictionary<string, object?>(), ResponseJson.Default)
     };
 
-    public async Task CompleteAsync()
+    public async Task CompleteAsync(bool inputRequired = false)
     {
         if (ui)
         {
@@ -126,7 +132,7 @@ internal sealed class AgentOutput(HttpResponse response, string name, bool ui, C
             var (usage, cost) = accounting.Snapshot();
             await EventAsync(new FinishUIPart
             {
-                FinishReason = _browserCalls.Count == 0 && !_review ? "stop" : "tool-calls",
+                FinishReason = _browserCalls.Count == 0 && !_review && !inputRequired ? "stop" : "tool-calls",
                 MessageMetadata = new()
                 {
                     Model = name, Timestamp = DateTimeOffset.UtcNow,

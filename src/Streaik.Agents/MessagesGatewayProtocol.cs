@@ -61,7 +61,7 @@ internal sealed class MessagesGatewayProtocol(bool anthropic) : NativeGatewayPro
                 _ => null
             }).OfType<MessageContentBlock>().ToArray());
         }
-        if (messages.Count == 0) throw new AgentRequestException("The Messages transport needs at least one user or assistant message.");
+        if (messages.Count == 0 && !input.HasFormHistory) throw new AgentRequestException("The Messages transport needs at least one user or assistant message.");
         var localTools = input.Tools.Concat(input.GatewayTools).Select(tool => input.NativeWaitSeconds is { } seconds && tool.Name == "wait"
             ? new MessageToolDefinition { Name = tool.Name, Type = WaitToolDefinition.AnthropicType, MaxWaitSeconds = seconds }
             : new MessageToolDefinition { Name = tool.Name, Description = tool.Description, InputSchema = tool.Schema, DeferLoading = tool.DeferLoading }).ToList();
@@ -239,7 +239,7 @@ internal sealed class MessagesGatewayProtocol(bool anthropic) : NativeGatewayPro
     {
         if (round.Finish == ChatFinishReason.Length) return;
         foreach (var block in blocks.Where(block => block.Type == "tool_use"))
-            round.Calls.Add(new(block.Id, block.Name, block.Input?.GetRawText()));
+            round.Calls.Add(new(block.Id, block.Name, block.Input?.GetRawText(), block.AdditionalProperties?.GetValueOrDefault("provider_metadata") ?? default));
         // Same-run local continuations replay the actual assistant blocks (including signed thinking),
         // not a reconstructed plaintext approximation. Never surface these through a public endpoint.
         if (blocks.Count > 0)

@@ -43,7 +43,7 @@ public sealed class Agent
 
     [JsonPropertyName("mcpClient")]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
-    public JsonElement? McpClient { get; init; }
+    public AgentMcpClientPolicy? McpClient { get; init; }
 
     [JsonPropertyName("tools")]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]

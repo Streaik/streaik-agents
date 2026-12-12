@@ -24,7 +24,6 @@
     }
   },
   "mcpClient": {
-    "capabilities": {},
     "policy": {
       "readOnlyHint": false,
       "openWorldHint": true,

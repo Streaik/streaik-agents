@@ -9,6 +9,7 @@ internal sealed record AgentHostedTools(HostedToolDefinition[] Client, HostedToo
 {
     internal WaitToolDefinition? LocalWait => Client.OfType<WaitToolDefinition>().SingleOrDefault();
     internal bool HasWait => Client.Concat(Server).Any(tool => tool is WaitToolDefinition);
+    internal bool HasForms => Client.Concat(Server).OfType<McpToolDefinition>().Any(tool => tool.SupportsFormElicitation);
 
     internal static AgentHostedTools Read(Agent agent)
     {
@@ -134,12 +135,13 @@ public sealed partial class AgentRuntime
         catch { zip.Dispose(); throw; }
     }
 
-    private async Task<HostedToolTurn?> OpenToolsAsync(AgentRunTarget target, CancellationToken ct, bool enforceBuiltInApprovals = false)
+    private async Task<HostedToolTurn?> OpenToolsAsync(AgentRunTarget target, CancellationToken ct, bool enforceBuiltInApprovals = false, bool interactiveForms = false)
     {
-        // Agent message projection cannot yet round-trip the gateway's protected form state.
-        // Do not run a form-enabled tool in a runtime that would discard the user's prompt.
-        if (target.Tools.Client.Concat(target.Tools.Server).OfType<McpToolDefinition>().Any(tool => tool.SupportsFormElicitation))
-            throw new AgentRequestException("Hosted MCP form elicitation requires a gateway chat run.", "unsupported_agent_tool");
+        if (target.Tools.HasForms && !interactiveForms)
+            throw new AgentRequestException("Hosted MCP form elicitation requires an interactive single-agent endpoint.", "unsupported_agent_tool");
+        if (target.Tools.HasForms && (target.Tools.HasWait || target.Tools.Client.Concat(target.Tools.Server)
+            .OfType<McpToolDefinition>().Any(tool => tool.SupportsFormElicitation && tool.AllowedCallers?.Contains(ToolCaller.Programmatic) == true)))
+            throw new AgentRequestException("Hosted MCP form elicitation requires direct, interactive tools.", "unsupported_agent_tool");
         if (target.Tools.HasWait && ((GetTransport(target.Definition), GetProvider(target.Model)) is not
                 ((Agent.DefaultTransport, "openai") or (MessagesGatewayProtocol.Path, "anthropic"))
             || target.Model.Id is "anthropic/agent" || target.Model.Id?.StartsWith("anthropic/agent/", StringComparison.Ordinal) == true))

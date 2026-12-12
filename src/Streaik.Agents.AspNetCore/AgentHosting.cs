@@ -1,4 +1,5 @@
 using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.DataProtection;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
@@ -22,6 +23,8 @@ public static class AgentHosting
         services.AddSingleton<AgentCatalog>();
         services.TryAddSingleton(new McpResultReviews());
         services.TryAddSingleton(new McpApprovalDecisions());
+        services.AddDataProtection();
+        services.TryAddSingleton<IMcpFormReplayStore, LocalMcpFormReplayStore>();
         services.TryAddSingleton<AgentWorkflowOwner>();
         services.TryAddSingleton<IAgentWorkflowContinuationStore>(provider =>
             new InMemoryAgentWorkflowContinuationStore(provider.GetService<TimeProvider>() ?? TimeProvider.System));

@@ -1,4 +1,5 @@
 using System.Runtime.CompilerServices;
+using System.Net.Http.Json;
 using System.Text;
 using System.Text.Json;
 using System.Threading.Channels;
@@ -12,22 +13,27 @@ namespace Streaik.Agents;
 // Shared Microsoft.Extensions.AI side of both native gateway transports. The codecs own the wire shapes.
 internal sealed class NativeGatewayChatClient(NativeGatewayProtocol protocol, HttpClient gateway, AgentRunTarget target,
     ChatOptions? defaults, AgentRunAccounting? accounting, HostedToolTurn? hosted, AgentExecutionApproval? execution,
-    bool reportHostedActivity) : IChatClient
+    bool reportHostedActivity, AgentMcpForms? forms = null) : IChatClient
 {
     private const int MaximumToolRounds = 12;
     private static readonly JsonElement DeniedMcp = JsonSerializer.SerializeToElement("The user declined to run the MCP tool.");
+    private McpFormWire.Protocol FormProtocol => protocol is MessagesGatewayProtocol ? McpFormWire.Protocol.Messages : McpFormWire.Protocol.Chat;
+    private JsonElement[] formHistory = [];
+    private JsonElement[]? gatewayReplay;
 
     public async Task<ChatResponse> GetResponseAsync(IEnumerable<ChatMessage> messages, ChatOptions? options = null,
         CancellationToken cancellationToken = default)
     {
-        var history = await BuildHistoryAsync(messages, cancellationToken);
+        var resumed = await RestoreFormAsync(cancellationToken);
+        var history = await BuildHistoryAsync(resumed ? [] : messages, options, cancellationToken);
         await using var run = OpenAsyncRun(history.Messages, options, cancellationToken);
         UsageDetails? usage = null;
         for (var round = 0; ; round++)
         {
             // Search/discovery tools can change the catalog between rounds.
-            var input = BuildRequest(history.Messages, options, stream: false, continuing: round != 0);
+            var input = BuildRequest(history.Messages, options, stream: false, continuing: round != 0 || resumed && gatewayReplay is null);
             var result = await ReadRoundAsync(input, cancellationToken);
+            await CheckGatewayFormAsync(input, result, cancellationToken);
             var calls = ReadCalls(input, result, round);
             Account(result, ref usage);
             if (run is not null && IsAsyncRound(run, calls))
@@ -38,7 +44,7 @@ internal sealed class NativeGatewayChatClient(NativeGatewayProtocol protocol, Ht
             }
             if (LocalCall(calls) is { } call)
             {
-                if (await InvokeAsync(result, call, input.History, null, cancellationToken) is not null)
+                if (await InvokeAsync(result, call, input, null, cancellationToken) is not null)
                     throw new AgentRequestException("This MCP call requires approval on a streaming UI route.", "mcp_approval_required");
                 continue;
             }
@@ -55,13 +61,14 @@ internal sealed class NativeGatewayChatClient(NativeGatewayProtocol protocol, Ht
     public async IAsyncEnumerable<ChatResponseUpdate> GetStreamingResponseAsync(IEnumerable<ChatMessage> messages,
         ChatOptions? options = null, [EnumeratorCancellation] CancellationToken cancellationToken = default)
     {
-        var history = await BuildHistoryAsync(messages, cancellationToken);
+        var resumed = await RestoreFormAsync(cancellationToken);
+        var history = await BuildHistoryAsync(resumed ? [] : messages, options, cancellationToken);
         await using var run = OpenAsyncRun(history.Messages, options, cancellationToken);
         foreach (var receipt in history.Receipts) yield return Update(receipt);
         UsageDetails? usage = null;
         for (var round = 0; ; round++)
         {
-            var input = BuildRequest(history.Messages, options, stream: true, continuing: round != 0);
+            var input = BuildRequest(history.Messages, options, stream: true, continuing: round != 0 || resumed && gatewayReplay is null);
             var result = new NativeRound();
             var text = new StringBuilder();
             await foreach (var delta in ReadStreamAsync(input, result, cancellationToken))
@@ -70,6 +77,7 @@ internal sealed class NativeGatewayChatClient(NativeGatewayProtocol protocol, Ht
                 yield return new ChatResponseUpdate(ChatRole.Assistant, delta) { ModelId = result.Model, ResponseId = result.Id };
             }
             result.Text = text.ToString();
+            await CheckGatewayFormAsync(input, result, cancellationToken);
             var calls = ReadCalls(input, result, round);
             Account(result, ref usage);
             List<AIContent> contents = [];
@@ -86,13 +94,13 @@ internal sealed class NativeGatewayChatClient(NativeGatewayProtocol protocol, Ht
             {
                 if (reportHostedActivity)
                 {
-                    await foreach (var item in InvokeWithActivityAsync(result, call, input.History, cancellationToken))
+                    await foreach (var item in InvokeWithActivityAsync(result, call, input, cancellationToken))
                     {
                         if (item is AgentExecutionApproval.Request) contents.Add(item);
                         else yield return Update(item);
                     }
                 }
-                else if (await InvokeAsync(result, call, input.History, null, cancellationToken) is { } pending) contents.Add(pending);
+                else if (await InvokeAsync(result, call, input, null, cancellationToken) is { } pending) contents.Add(pending);
                 if (contents.Count == 0) continue;
             }
             else contents.AddRange(calls);
@@ -115,6 +123,7 @@ internal sealed class NativeGatewayChatClient(NativeGatewayProtocol protocol, Ht
     {
         using var timeout = Timeout(ct);
         using var request = protocol.CreateRequest(gateway, target.Headers, input);
+        await ApplyFormHistoryAsync(request, timeout.Token);
         using var response = await gateway.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, timeout.Token);
         await NativeGatewayProtocol.EnsureSuccessAsync(response, Sanitize, timeout.Token);
         await using var stream = await response.Content.ReadAsStreamAsync(timeout.Token);
@@ -128,6 +137,7 @@ internal sealed class NativeGatewayChatClient(NativeGatewayProtocol protocol, Ht
     {
         using var timeout = Timeout(ct);
         using var request = protocol.CreateRequest(gateway, target.Headers, input);
+        await ApplyFormHistoryAsync(request, timeout.Token);
         using var response = await gateway.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, timeout.Token);
         await NativeGatewayProtocol.EnsureSuccessAsync(response, Sanitize, timeout.Token);
         await using var stream = await response.Content.ReadAsStreamAsync(timeout.Token);
@@ -151,6 +161,41 @@ internal sealed class NativeGatewayChatClient(NativeGatewayProtocol protocol, Ht
     }
 
     private AgentUpstreamStreamException Failure(string? message) => new(Sanitize(message));
+
+    private async Task<bool> RestoreFormAsync(CancellationToken ct)
+    {
+        if (forms is null || await forms.ResumeAsync(hosted, ct) is not { } saved) return false;
+        formHistory = saved.History;
+        if (saved.GatewayCalls is not null) gatewayReplay = saved.Input(FormProtocol);
+        else if (saved.CallId is { } id)
+            formHistory = [.. formHistory, FormProtocol == McpFormWire.Protocol.Chat
+                ? JsonSerializer.SerializeToElement(new { role = "tool", tool_call_id = id, content = saved.Result })
+                : JsonSerializer.SerializeToElement(new { role = "user", content = new[] { new { type = "tool_result", tool_use_id = id, content = saved.Result } } })];
+        return true;
+    }
+
+    private async Task ApplyFormHistoryAsync(HttpRequestMessage request, CancellationToken ct)
+    {
+        if (formHistory.Length == 0 && gatewayReplay is null) return;
+        using var content = request.Content!;
+        using var document = JsonDocument.Parse(await content.ReadAsStringAsync(ct));
+        var fields = document.RootElement.EnumerateObject().ToDictionary(item => item.Name, item => item.Value, StringComparer.Ordinal);
+        fields["messages"] = JsonSerializer.SerializeToElement((gatewayReplay ?? formHistory).Concat(fields["messages"].EnumerateArray()));
+        request.Content = JsonContent.Create(JsonSerializer.SerializeToElement(fields));
+    }
+
+    private async Task CheckGatewayFormAsync(NativeRequest input, NativeRound result, CancellationToken ct)
+    {
+        gatewayReplay = null;
+        if (!result.Calls.Any(call => McpFormWire.IsId(call.Id) || McpFormWire.IsReserved(call.Name))) return;
+        if (forms is null || result.Finish != ChatFinishReason.ToolCalls) throw AgentMcpForms.Invalid();
+        var history = await CaptureAsync(input, ct);
+        throw forms.GatewayPause(result.Calls.Select(call => AgentMcpForms.GatewayCall(call.Id, call.Name, call.Arguments, call.Metadata)), () => history)
+            ?? throw AgentMcpForms.Invalid();
+    }
+
+    private async Task<JsonElement[]> CaptureAsync(NativeRequest input, CancellationToken ct)
+        => [.. formHistory, .. await protocol.CaptureHistoryAsync(input, ct)];
 
     private NativeRequest BuildRequest(List<ChatMessage> history, ChatOptions? options, bool stream, bool continuing)
     {
@@ -202,7 +247,7 @@ internal sealed class NativeGatewayChatClient(NativeGatewayProtocol protocol, Ht
             throw new AgentRequestException("Required tool choices must reference declared function tools.", "invalid_agent_tool");
         bool? parallel = tools.Count + gatewayTools.Count == 0 ? null
             : hosted is not null || gatewayTools.Count != 0 ? false : effective.AllowMultipleToolCalls;
-        return new(target.Model, history, instructions, effective, tools, gatewayTools, mode, parallel, stream, waitSeconds);
+        return new(target.Model, history, instructions, effective, tools, gatewayTools, mode, parallel, stream, waitSeconds, formHistory.Length != 0);
     }
 
     private List<FunctionCallContent> ReadCalls(NativeRequest input, NativeRound result, int round)
@@ -272,7 +317,7 @@ internal sealed class NativeGatewayChatClient(NativeGatewayProtocol protocol, Ht
         return null;
     }
 
-    private async Task<AgentExecutionApproval.Request?> InvokeAsync(NativeRound result, FunctionCallContent call, List<ChatMessage> history,
+    private async Task<AgentExecutionApproval.Request?> InvokeAsync(NativeRound result, FunctionCallContent call, NativeRequest input,
         Func<HostedToolActivity, Task>? observe, CancellationToken ct)
     {
         var arguments = JsonSerializer.SerializeToElement(call.Arguments);
@@ -280,19 +325,20 @@ internal sealed class NativeGatewayChatClient(NativeGatewayProtocol protocol, Ht
             : await hosted!.InvokeAsync(call.Name, call.CallId, arguments, observe, ct);
         if (outcome is McpCallOutcome.ApprovalRequired { Approval: var approval } && execution is not null)
             return await execution.IssueAsync(target.Model.Id, AgentExecutionApproval.Call.Local(approval), approval.Input, ct);
-        if (outcome is not McpCallOutcome.Completed completed)
+        if (outcome is not (McpCallOutcome.Completed or McpCallOutcome.InputRequired))
             throw new AgentRequestException("This MCP call requires approval before execution and was not dispatched.", "mcp_approval_required");
         List<AIContent> assistant = [];
         if (result.Text.Length > 0) assistant.Add(new TextContent(result.Text));
         assistant.Add(call);
         if (result.Replay is { } replay) assistant.Add(replay);
-        history.Add(new(ChatRole.Assistant, assistant));
-        history.Add(new(ChatRole.Tool, [new FunctionResultContent(call.CallId, HostedToolOutput.Text(completed.Output))]));
+        input.History.Add(new(ChatRole.Assistant, assistant));
+        if (outcome is McpCallOutcome.InputRequired pending) throw AgentMcpForms.PauseLocal(await CaptureAsync(input, ct), pending);
+        input.History.Add(new(ChatRole.Tool, [new FunctionResultContent(call.CallId, HostedToolOutput.Text(((McpCallOutcome.Completed)outcome).Output))]));
         return null;
     }
 
     private async IAsyncEnumerable<AIContent> InvokeWithActivityAsync(NativeRound result, FunctionCallContent call,
-        List<ChatMessage> history, [EnumeratorCancellation] CancellationToken ct)
+        NativeRequest input, [EnumeratorCancellation] CancellationToken ct)
     {
         var queue = Channel.CreateUnbounded<AIContent>(new() { SingleReader = true, SingleWriter = true });
         using var invocation = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -304,7 +350,7 @@ internal sealed class NativeGatewayChatClient(NativeGatewayProtocol protocol, Ht
         {
             try
             {
-                var pending = await InvokeAsync(result, call, history, activity => queue.Writer.WriteAsync(
+                var pending = await InvokeAsync(result, call, input, activity => queue.Writer.WriteAsync(
                     new HostedToolActivityContent(activity with { Input = activity.Input.Clone() }), invocation.Token).AsTask(), invocation.Token);
                 if (pending is not null) await queue.Writer.WriteAsync(pending, invocation.Token);
                 queue.Writer.Complete();
@@ -313,7 +359,8 @@ internal sealed class NativeGatewayChatClient(NativeGatewayProtocol protocol, Ht
         }
     }
 
-    private async Task<(List<ChatMessage> Messages, List<AgentExecutionApproval.Request> Receipts)> BuildHistoryAsync(IEnumerable<ChatMessage> messages, CancellationToken ct)
+    private async Task<(List<ChatMessage> Messages, List<AgentExecutionApproval.Request> Receipts)> BuildHistoryAsync(
+        IEnumerable<ChatMessage> messages, ChatOptions? options, CancellationToken ct)
     {
         var supplied = messages.ToArray();
         List<ChatMessage> history = [];
@@ -378,8 +425,15 @@ internal sealed class NativeGatewayChatClient(NativeGatewayProtocol protocol, Ht
                 var value = DeniedMcp;
                 if (approved)
                 {
-                    if (hosted is null || await hosted.ResumeApprovedAsync(new(id, call.CallId, call.Server,
-                        binding, call.Name, ToolCaller.Direct, args), ct) is not McpCallOutcome.Completed done)
+                    var outcome = hosted is null ? null : await hosted.ResumeApprovedAsync(new(id, call.CallId, call.Server,
+                        binding, call.Name, ToolCaller.Direct, args), ct);
+                    if (forms is not null && outcome is McpCallOutcome.InputRequired pendingForm)
+                    {
+                        history.Add(Invocation(call, args));
+                        var input = BuildRequest(history, options, stream: false, continuing: true);
+                        throw AgentMcpForms.PauseLocal(await CaptureAsync(input, ct), pendingForm);
+                    }
+                    if (outcome is not McpCallOutcome.Completed done)
                         throw AgentExecutionApproval.Invalid();
                     value = done.Output;
                     if (value.GetRawText().Length > 512 * 1024) throw AgentExecutionApproval.Invalid();
@@ -394,11 +448,13 @@ internal sealed class NativeGatewayChatClient(NativeGatewayProtocol protocol, Ht
         void AddLocal(AgentExecutionApproval.Call call, JsonElement input, JsonElement output)
         {
             RequireLocal(call);
-            var name = call.LocalFunction;
-            history.Add(new(ChatRole.Assistant, [new FunctionCallContent(call.CallId, name, input.Deserialize<Dictionary<string, object?>>()!)]));
+            history.Add(Invocation(call, input));
             history.Add(new(ChatRole.Tool, [new FunctionResultContent(call.CallId, HostedToolOutput.Text(output))]));
         }
     }
+
+    private static ChatMessage Invocation(AgentExecutionApproval.Call call, JsonElement input)
+        => new(ChatRole.Assistant, [new FunctionCallContent(call.CallId, call.LocalFunction, input.Deserialize<Dictionary<string, object?>>()!)]);
 
     private static void RequireLocal(AgentExecutionApproval.Call call)
     {

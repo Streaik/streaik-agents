@@ -17,10 +17,10 @@ internal sealed class AgentGatewayHttpException(HttpStatusCode status, string? d
 }
 
 internal sealed record NativeFunction(string Name, string? Description, JsonElement Schema, bool? DeferLoading = null);
-internal sealed record NativeCall(string? Id, string? Name, string? Arguments);
+internal sealed record NativeCall(string? Id, string? Name, string? Arguments, JsonElement Metadata = default);
 internal sealed record NativeRequest(AgentModel Model, List<ChatMessage> History, string? Instructions, ChatOptions? Options,
     IReadOnlyList<NativeFunction> Tools, IReadOnlyList<NativeFunction> GatewayTools, ChatToolMode? ToolMode, bool? Parallel, bool Stream,
-    int? NativeWaitSeconds = null);
+    int? NativeWaitSeconds = null, bool HasFormHistory = false);
 
 internal sealed class NativeRound
 {
@@ -70,6 +70,13 @@ internal abstract class NativeGatewayProtocol
             request.Headers.Add("anthropic-version", input.NativeWaitSeconds is not null || input.GatewayTools.Any(tool => tool.Name == "wait")
                 ? "2026-10-21" : "2023-06-01");
         return request;
+    }
+
+    internal async Task<JsonElement[]> CaptureHistoryAsync(NativeRequest input, CancellationToken ct)
+    {
+        using var content = Encode(input);
+        using var document = JsonDocument.Parse(await content.ReadAsStringAsync(ct));
+        return document.RootElement.GetProperty("messages").EnumerateArray().Select(message => message.Clone()).ToArray();
     }
 
     public static async Task EnsureSuccessAsync(HttpResponseMessage response, Func<string?, string?> sanitize, CancellationToken ct)
