@@ -269,9 +269,9 @@ public sealed class AgentEndpointTests
     }
 
     [Theory]
-    [InlineData("""{"type":"resource_read","enabled":false}""")]
-    [InlineData("""{"type":"resource_read","execution":"server"}""")]
-    public async Task Resource_policy_keeps_signed_agent_history_but_cannot_resume_a_pending_read(string settings)
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Turning_off_local_resources_keeps_signed_agent_history_but_cannot_resume_a_pending_read(bool hosted)
     {
         var reads = 0;
         await using var host = await TestAgentHost.StartAsync(azure: true, mcp: new HostedToolAccess(
@@ -283,11 +283,13 @@ public sealed class AgentEndpointTests
                 name = "read_resource", arguments = """{"server_label":"inventory","uri":"fixture://inventory"}""" }]);
         var request = JsonNode.Parse("""
             {"id":"resource-policy","agent":{"name":"Inventory","model":{"id":"openai/test"},"tools":[
-              {"type":"mcp","server_label":"inventory","server_url":"https://inventory.example.test/mcp"}, {"type":"resource_search"}]},
+              {"type":"mcp","server_label":"inventory","server_url":"https://inventory.example.test/mcp"},
+              {"type":"resource_search"}, {"type":"resource_read"}]},
              "messages":[{"id":"u","role":"user","parts":[{"type":"text","text":"Read inventory"}]}]}
             """)!;
         var tools = request["agent"]!["tools"]!.AsArray();
-        var policy = JsonNode.Parse(settings)!;
+        var descriptor = tools[^1]!;
+        var hostedDescriptor = JsonNode.Parse("""{"type":"resource_read","execution":"server"}""")!;
         Task<HttpResponseMessage> Post() => host.Client.SendAsync(TestAgentHost.Post(Chat, request, TestAgentHost.Token("alice")));
         using var first = await Post();
         var wire = await first.Content.ReadAsStringAsync();
@@ -297,12 +299,14 @@ public sealed class AgentEndpointTests
             Assert.Single(events, part => EventType(part) == "tool-approval-request"), true);
         var messages = request["messages"]!.AsArray();
         messages.Add(new JsonObject { ["id"] = "a", ["role"] = "assistant", ["parts"] = new JsonArray(decision) });
-        tools.Add(policy);
+        tools.Remove(descriptor);
+        if (hosted) tools.Add(hostedDescriptor);
         using var blocked = await Post();
         Assert.Contains("invalid MCP execution approval", await blocked.Content.ReadAsStringAsync());
         Assert.Equal(0, reads);
 
-        tools.Remove(policy);
+        if (hosted) tools.Remove(hostedDescriptor);
+        tools.Add(descriptor);
         using var approved = await Post();
         var completed = await approved.Content.ReadAsStringAsync();
         Assert.Contains("done", completed);
@@ -313,7 +317,8 @@ public sealed class AgentEndpointTests
         receipt["output"] = JsonNode.Parse(Assert.Single(frames, part => EventType(part) == "tool-output-available").GetProperty("output").GetRawText());
         decision.Parent!.AsArray().Add(receipt);
         messages.Add(JsonNode.Parse("""{"id":"u2","role":"user","parts":[{"type":"text","text":"Continue"}]}"""));
-        tools.Add(policy);
+        tools.Remove(descriptor);
+        if (hosted) tools.Add(hostedDescriptor);
         using var replayed = await Post();
         Assert.Contains("done", await replayed.Content.ReadAsStringAsync());
         var replay = host.Gateway.Calls.Last().Body;

@@ -79,7 +79,7 @@ internal sealed class AgentExecutionApproval(string? scope, ToolApprovalSigner? 
             var local = call.Kind == "builtin";
             var descriptors = local ? tools.Client : tools.Server;
             if (!historical && ResourceReadDefinition.IsResourceFunction(call.Name)
-                && !ResourceReadDefinition.AllowsResources(descriptors, local ? "client" : "server")) throw Invalid();
+                && !ResourceReadDefinition.AllowsResources(descriptors)) throw Invalid();
             var binding = HostedToolTurn.BuiltInApprovalBinding(descriptors, call.Name, ToolCaller.Direct);
             if (call.Server != HostedToolTurn.BuiltInServerLabel || binding is null || call.Binding is not null && call.Binding != binding
                 || call.Kind == "native-builtin" && call.Proof is null) throw Invalid();
