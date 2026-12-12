@@ -136,6 +136,10 @@ public sealed partial class AgentRuntime
 
     private async Task<HostedToolTurn?> OpenToolsAsync(AgentRunTarget target, CancellationToken ct, bool enforceBuiltInApprovals = false)
     {
+        // Agent message projection cannot yet round-trip the gateway's protected form state.
+        // Do not run a form-enabled tool in a runtime that would discard the user's prompt.
+        if (target.Tools.Client.Concat(target.Tools.Server).OfType<McpToolDefinition>().Any(tool => tool.SupportsFormElicitation))
+            throw new AgentRequestException("Hosted MCP form elicitation requires a gateway chat run.", "unsupported_agent_tool");
         if (target.Tools.HasWait && ((GetTransport(target.Definition), GetProvider(target.Model)) is not
                 ((Agent.DefaultTransport, "openai") or (MessagesGatewayProtocol.Path, "anthropic"))
             || target.Model.Id is "anthropic/agent" || target.Model.Id?.StartsWith("anthropic/agent/", StringComparison.Ordinal) == true))
