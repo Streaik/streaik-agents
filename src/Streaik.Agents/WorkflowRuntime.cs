@@ -47,7 +47,7 @@ public sealed partial class AgentRuntime
         Agent? selected = null;
         if (result?.Answers is { Count: 1 } answers && answers.TryGetValue("agent", out var answer)
             && answer is DecisionChoiceAnswer { Choice: { } choice }) choices.TryGetValue(choice, out selected);
-        if (result is not null) accounting.ObserveDecision(selected?.Name, GetProvider(router), result);
+        if (result is not null) accounting.ObserveDecision(result);
         if (selected is not null) return selected;
 
         throw new InvalidOperationException("The gateway did not select an offered agent.");

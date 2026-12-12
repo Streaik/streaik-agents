@@ -166,9 +166,8 @@ public sealed class AgentProtocolEndpointTests
     [InlineData(false)]
     public async Task Decisions_preserves_the_winner_across_repeated_tool_rounds(bool chat)
     {
-        var writer = new AgentUsageWriter();
-        await using var host = await TestAgentHost.StartAsync(azure: true, configureServices: writer.Register);
-        var credential = AgentUsageWriter.Credential;
+        await using var host = await TestAgentHost.StartAsync(azure: true);
+        var credential = TestAgentHost.Token("user");
         var turns = 0;
         host.Gateway.Respond = call => call.Endpoint.AbsolutePath.EndsWith("/api/decisions", StringComparison.Ordinal)
             ? GatewayFixture.Reply("""{"answers":{"agent":{"type":"choice","choice":"agent-1"}},"usage":{"inputTokens":20,"outputTokens":1}}""")
@@ -182,26 +181,19 @@ public sealed class AgentProtocolEndpointTests
         using var initial = await SendAsync(host, chat, WithoutModel(chat,
             """, "models":["GreetingAgent","ReviewAgent"], "workflow_type":"decisions", "workflow_metadata":{"decisions":{"model":"openai/router"}}""" + tools), credential);
         var first = await Token(initial);
-        var initialUsage = await writer.ReadAsync();
-        Assert.Equal("ReviewAgent", initialUsage.Model);
-        Assert.Equal("openai", initialUsage.Provider);
-        Assert.Equal(25L, initialUsage.InputTokens);
-        Assert.Equal(3L, initialUsage.OutputTokens);
         using var second = await SendAsync(host, chat, Resume(chat, first, CallId, false), credential);
         using var completed = await SendAsync(host, chat, Resume(chat, await Token(second), CallId, false), credential);
         Assert.Equal(HttpStatusCode.OK, completed.StatusCode);
         Assert.Contains("Decision winner completed", await completed.Content.ReadAsStringAsync());
-        Assert.Single(host.Gateway.Calls, call => call.Endpoint.AbsolutePath.EndsWith("/api/decisions", StringComparison.Ordinal));
+        var router = Assert.Single(host.Gateway.Calls, call => call.Endpoint.AbsolutePath.EndsWith("/api/decisions", StringComparison.Ordinal));
+        Assert.Equal("Decisions router", router.Headers["X-Streaik-Client-Name"]);
         Assert.All(host.Gateway.Calls.Where(call => call.Endpoint.AbsolutePath.EndsWith("/v1/responses", StringComparison.Ordinal)),
-            call => Assert.Equal("openai/review", call.Body.GetProperty("model").GetString()));
+            call =>
+            {
+                Assert.Equal("openai/review", call.Body.GetProperty("model").GetString());
+                Assert.Equal("ReviewAgent", call.Headers["X-Streaik-Client-Name"]);
+            });
         Assert.Equal(3, turns);
-        foreach (var usage in new[] { await writer.ReadAsync(), await writer.ReadAsync() })
-        {
-            Assert.Equal("ReviewAgent", usage.Model);
-            Assert.Equal(5L, usage.InputTokens);
-            Assert.Equal(2L, usage.OutputTokens);
-        }
-        Assert.False(writer.HasRows);
 
         static async Task<string> Token(HttpResponseMessage reply)
         {
@@ -230,6 +222,8 @@ public sealed class AgentProtocolEndpointTests
         Assert.Equal("sequential", workflow.GetProperty("model").GetString());
         Assert.Contains("Hello there", workflow.GetRawText());
         Assert.Equal(3, host.Gateway.Calls.Count);
+        Assert.Equal(new[] { "Inline", "GreetingAgent", "ReviewAgent" },
+            host.Gateway.Calls.Select(call => call.Headers["X-Streaik-Client-Name"]));
         foreach (var options in new[] { "", ", \"models\":\"GreetingAgent\"", """, "agents":[null]""",
                      ", \"models\":[\"GreetingAgent\"],\"workflowType\":\"concurrent\"", """, "models":["GreetingAgent"],"unknown":true""" })
         {

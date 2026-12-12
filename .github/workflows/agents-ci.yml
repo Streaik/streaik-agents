@@ -63,12 +63,6 @@ jobs:
           repository: Streaik/streaik-mcp-servers
           path: streaik-mcp-servers
 
-      - name: Checkout Telemetry
-        uses: actions/checkout@v4
-        with:
-          repository: Streaik/streaik-telemetry
-          path: streaik-telemetry
-
       - name: Setup .NET 11
         uses: actions/setup-dotnet@v4
         with:

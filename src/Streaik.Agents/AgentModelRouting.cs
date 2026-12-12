@@ -109,7 +109,7 @@ public sealed partial class AgentRuntime
                 ?? throw new AgentRequestException("The agent does not have an eligible answer model.", "answer_model_required");
 
             if (router is not null && candidates.Length > 1 && await headersFor(agent, router, true) is { } routerHeaders)
-                answer = await SelectModelAsync(agent, router, candidates, catalog, messages, ModelHeaders(router, routerHeaders), ct, accounting) ?? answer;
+                answer = await SelectModelAsync(agent, router, candidates, catalog, messages, ModelHeaders(agent, router, routerHeaders), ct, accounting) ?? answer;
 
             targets.Add(await CreateTargetAsync(agent, answer, headersFor, skillCatalogHeaders));
         }
@@ -123,7 +123,7 @@ public sealed partial class AgentRuntime
     {
         var headers = await headersFor(agent, answer, false) ?? EmptyHeaders;
         var tools = AgentHostedTools.Read(agent);
-        var inferenceHeaders = ModelHeaders(answer, headers);
+        var inferenceHeaders = ModelHeaders(agent, answer, headers);
         var searchHeaders = new Dictionary<string, IReadOnlyDictionary<string, string>>(StringComparer.Ordinal)
             { [GetProvider(answer)] = inferenceHeaders };
         foreach (var id in SearchModels(tools))
@@ -131,7 +131,7 @@ public sealed partial class AgentRuntime
             var model = new AgentModel { Id = id };
             var provider = GetProvider(model);
             if (!searchHeaders.ContainsKey(provider) && await headersFor(agent, model, true) is { } credentials)
-                searchHeaders[provider] = ModelHeaders(model, credentials);
+                searchHeaders[provider] = ModelHeaders(agent, model, credentials);
         }
         // Only pass a named key understood by the gateway for its own hosted selectors. Never reuse an inbound bearer across providers.
         foreach (var provider in SearchModels(tools.Server).Select(id => id[..id.IndexOf('/')]).Distinct(StringComparer.Ordinal))
@@ -224,7 +224,7 @@ public sealed partial class AgentRuntime
             using var response = await gateway.SendAsync(request, ct);
             response.EnsureSuccessStatusCode();
             var decision = await response.Content.ReadFromJsonAsync<DecisionResponse>(ct);
-            if (decision is not null) accounting?.ObserveDecision(agent.Name!, GetProvider(router), decision);
+            if (decision is not null) accounting?.ObserveDecision(decision);
             return decision?.Answers is { Count: 1 } answers && answers.TryGetValue("model", out var answer)
                 && answer is DecisionChoiceAnswer { Choice: { } choice } ? candidates.FirstOrDefault(model => model.Id == choice) : null;
         }
@@ -244,7 +244,7 @@ public sealed partial class AgentRuntime
     private static bool RoutingFailed(Exception error, CancellationToken ct) => !ct.IsCancellationRequested
         && error is HttpRequestException or JsonException or InvalidOperationException or NotSupportedException or OperationCanceledException;
 
-    internal Dictionary<string, string> ModelHeaders(AgentModel model, IReadOnlyDictionary<string, string> credentials)
+    internal Dictionary<string, string> ModelHeaders(Agent agent, AgentModel model, IReadOnlyDictionary<string, string> credentials)
     {
         var provider = GetProvider(model);
         var headers = ScopeHeaders(credentials, new HashSet<string>(StringComparer.Ordinal) { provider });
@@ -252,6 +252,10 @@ public sealed partial class AgentRuntime
             // Definitions can negotiate supported provider features but cannot mint/replace credentials or control HTTP transport.
             if (IsNegotiationHeader(provider, name) && !string.IsNullOrWhiteSpace(value) && !value.Any(char.IsControl))
                 headers.TryAdd(name, value);
+        // The runtime also uses the agent's name as its public model ID. Do not use the upstream model ID
+        // or let a credential source or provider header override the logical agent's identity.
+        var clientName = agent.Name!;
+        headers["X-Streaik-Client-Name"] = clientName.Any(c => c is < ' ' or > '~') ? Uri.EscapeDataString(clientName) : clientName;
         return headers;
     }
 

@@ -18,8 +18,7 @@ public sealed class AgentAccountingTests
     public async Task Sums_decision_cost_without_decision_usage_and_measures_only_agent_timing(string endpoint, bool stream)
     {
         var clock = new StepClock();
-        var writer = new AgentUsageWriter();
-        await using var host = await TestAgentHost.StartAsync(azure: true, clock: clock, configureServices: writer.Register);
+        await using var host = await TestAgentHost.StartAsync(azure: true, clock: clock);
         var completed = JsonNode.Parse(GatewayFixture.Completed)!;
         completed["metadata"] = JsonNode.Parse("""{"gateway":{"cost":"0.125","ttft":999,"tps":999},"unrelated":true}""");
         completed["usage"]!["input_tokens_details"] = JsonNode.Parse("""{"cached_tokens":2,"cache_write_tokens":1}""");
@@ -30,6 +29,7 @@ public sealed class AgentAccountingTests
             {
                 clock.GetTimestamp(); // Simulate time spent at each routing step before the answer stream starts.
                 var agentChoice = call.Body.GetProperty("questions").TryGetProperty("agent", out _);
+                Assert.Equal(agentChoice ? "Decisions router" : "Selected", call.Headers["X-Streaik-Client-Name"]);
                 var (question, choice, cost) = agentChoice ? ("agent", "agent-0", "0.25") : ("model", "openai/second", "0.5");
                 return GatewayFixture.Reply($$$"""
                     {"answers":{"{{{question}}}":{"type":"choice","choice":"{{{choice}}}"}},
@@ -38,6 +38,7 @@ public sealed class AgentAccountingTests
                     """);
             }
             Assert.Equal("openai/second", call.Body.GetProperty("model").GetString());
+            Assert.Equal("Selected", call.Headers["X-Streaik-Client-Name"]);
             var result = completed.ToJsonString();
             // Only the completed result counts, even if an earlier frame carries the same totals.
             var prefix = $"data: {{\"type\":\"response.created\",\"response\":{result}}}\n\n" + GatewayFixture.FirstDelta
@@ -55,7 +56,8 @@ public sealed class AgentAccountingTests
             """);
         body[chat ? "workflowType" : "workflow_type"] = "decisions";
         body[chat ? "workflowMetadata" : "workflow_metadata"] = JsonNode.Parse("""{"decisions":{"model":"anthropic/agent-router"}}""");
-        using var request = TestAgentHost.Post(endpoint, body, AgentUsageWriter.Credential);
+        using var request = TestAgentHost.Post(endpoint, body, TestAgentHost.Token("user"));
+        request.Headers.Add("X-Streaik-Client-Name", "Other App (web)");
         using var response = await host.Client.SendAsync(request);
         var wire = await response.Content.ReadAsStringAsync();
         Assert.True(response.IsSuccessStatusCode, wire);
@@ -78,16 +80,6 @@ public sealed class AgentAccountingTests
         Assert.Equal(stream ? 1d : null, (double?)gateway["tps"]);
         Assert.Equal(stream ? 3 : 1, gateway.Count);
 
-        var rows = new[] { await writer.ReadAsync(), await writer.ReadAsync() };
-        Assert.All(rows, row => Assert.Equal("Selected", row.Model));
-        var routing = Assert.Single(rows, row => row.Provider == "anthropic");
-        Assert.Equal(200L, routing.InputTokens);
-        Assert.Equal(400L, routing.OutputTokens);
-        Assert.Equal(0.75m, routing.Cost);
-        var answer = Assert.Single(rows, row => row.Provider == "openai");
-        Assert.Equal(5L, answer.InputTokens);
-        Assert.Equal(2L, answer.OutputTokens);
-        Assert.Equal(0.125m, answer.Cost);
     }
 
     [Theory]

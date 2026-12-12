@@ -5,7 +5,6 @@ using Streaik.Agents.AspNetCore;
 using Streaik.Agents.Blob;
 using Streaik.Agents.Documentation;
 using Streaik.Mcp.Hosting;
-using Streaik.Telemetry.Mcp;
 using Streaik.Tools;
 
 namespace Streaik.Agents.AzureAuth;
@@ -98,7 +97,6 @@ internal static class AzureAgentAuth
         agents.MapStreaikAgents();
         if (app.Services.GetRequiredService<IServiceProviderIsService>().IsService(typeof(BlobAgentSource)))
             agents.MapBlobAgentManagement();
-        app.MapStreaikTelemetryMcp(Access, McpCors);
         app.MapStreaikSharePointRuntimeMcp(Access, McpCors,
             app.Configuration["Mcp:DarkIcon"], app.Configuration["Mcp:LightIcon"],
             enableWorkflows: app.Configuration.GetValue<bool>("StreaikAgents:SharePointRuntime:EnableWorkflows"));

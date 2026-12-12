@@ -11,7 +11,6 @@ using Microsoft.Extensions.AI;
 using Streaik.ChatCompletions.Models;
 using Streaik.Messages;
 using Streaik.Responses;
-using Streaik.Telemetry;
 using Streaik.Tools;
 
 namespace Streaik.Agents.AspNetCore;
@@ -113,7 +112,7 @@ public static class AgentEndpoints
         AgentProtocolOutput? protocolOutput = null;
         try
         {
-            var accounting = CreateAccounting(context);
+            var accounting = new AgentRunAccounting();
             var clock = context.RequestServices.GetService<TimeProvider>() ?? TimeProvider.System;
             long? started = input.Stream ? clock.GetTimestamp() : null;
             var credentials = context.RequestServices.GetService<IAgentGatewayHeaders>();
@@ -145,7 +144,7 @@ public static class AgentEndpoints
 
             if (router is not null)
                 participants = [await runtime.SelectAgentAsync(router, participants, input.Messages,
-                    runtime.ModelHeaders(router.Model!, (await HeadersFor(router, router.Model!, false))!), ct, accounting)];
+                    runtime.ModelHeaders(router, router.Model!, (await HeadersFor(router, router.Model!, false))!), ct, accounting)];
             // Resolve only the chosen agents, once per workflow run, before running answer inference.
             IReadOnlyList<AgentRunTarget> targets;
             WorkflowToolExchange? exchange = null;
@@ -329,19 +328,6 @@ public static class AgentEndpoints
             }
             else await Error(status, code, message);
         }
-    }
-
-    private static AgentRunAccounting CreateAccounting(HttpContext context)
-    {
-        if (context.RequestServices.GetService<UsageRecorder>() is not { } recorder ||
-            context.GetEndpoint() is not RouteEndpoint { RoutePattern.RawText: { } path })
-            return new();
-
-        var accounting = new AgentRunAccounting(trackTelemetry: true);
-        var endpoint = path.StartsWith('/') ? path : "/" + path;
-        context.Response.OnCompleted(() => Task.WhenAll(accounting.TelemetrySnapshot().Select(row =>
-            recorder.RecordAsync(context.User, endpoint, row.Provider, row.AgentId, row.Usage, row.Cost))));
-        return accounting;
     }
 
     private static Exception? FindUpstreamFailure(Exception error, int depth = 0) => error switch
