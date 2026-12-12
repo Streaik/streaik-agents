@@ -9,13 +9,5 @@
     "providerMetadata": {
       "reasoning_effort": "high"
     }
-  },
-  "mcpClient": {
-    "policy": {
-      "readOnlyHint": false,
-      "openWorldHint": true,
-      "idempotentHint": false,
-      "destructiveHint": true
-    }
   }
 }

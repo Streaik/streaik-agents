@@ -202,14 +202,6 @@
             "id": "openai/gpt-realtime-2.1-mini"
         }
     },
-    "mcpClient": {
-        "policy": {
-            "readOnlyHint": false,
-            "openWorldHint": true,
-            "idempotentHint": false,
-            "destructiveHint": true
-        }
-    },
     "evaluations": {
         "localEvaluator": {
             "nonEmpty": {

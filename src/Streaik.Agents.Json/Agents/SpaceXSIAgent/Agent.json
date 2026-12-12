@@ -40,13 +40,5 @@
             },
             "parallel_tool_calls": true
         }
-    },
-    "mcpClient": {
-        "policy": {
-            "readOnlyHint": false,
-            "openWorldHint": true,
-            "idempotentHint": false,
-            "destructiveHint": true
-        }
     }
 }

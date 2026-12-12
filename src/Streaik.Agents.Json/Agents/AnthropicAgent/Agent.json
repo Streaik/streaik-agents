@@ -88,14 +88,6 @@
             }
         }
     },
-    "mcpClient": {
-        "policy": {
-            "readOnlyHint": false,
-            "openWorldHint": true,
-            "idempotentHint": false,
-            "destructiveHint": true
-        }
-    },
     "evaluations": {
         "localEvaluator": {
             "nonEmpty": {

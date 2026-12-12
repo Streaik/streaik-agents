@@ -12,8 +12,7 @@ internal static class SharePointAgentImport
             new JsonDocumentOptions { AllowDuplicateProperties = false }) as JsonObject
             ?? throw new JsonException("Expected an agent object.");
 
-        // Translate only the old declarative MCP registrations this runtime can run without
-        // stripping an access policy or forwarding credentials carried by the file.
+        // Translate only declarative MCP registrations; do not forward credentials carried by the file.
         if (document.Remove("mcpServers", out var legacy) && legacy is not null)
         {
             if (legacy is not JsonObject servers) throw new JsonException("Expected an MCP server map.");
@@ -23,9 +22,8 @@ internal static class SharePointAgentImport
             {
                 if (value is not JsonObject server) throw new JsonException("Expected a legacy MCP server object.");
                 if (server["disabled"]?.GetValue<bool>() == true) continue;
-                if (document["mcpClient"] is JsonObject client && client["policy"] is JsonObject { Count: > 0 } ||
-                    server["headers"] is not (null or JsonObject { Count: 0 }))
-                    throw new McpException("Migrate legacy MCP credentials and client policies to Backend 2 before running this agent.");
+                if (server["headers"] is not (null or JsonObject { Count: 0 }))
+                    throw new McpException("Migrate legacy MCP credentials to Backend 2 before running this agent.");
                 if (server["type"]?.GetValue<string>() is not (null or "http" or "streamable-http"))
                     throw new McpException("This legacy agent uses an unsupported MCP transport.");
                 var descriptor = new JsonObject
@@ -45,6 +43,7 @@ internal static class SharePointAgentImport
             if (!document.Remove(field, out var legacyBundles) || legacyBundles is null or JsonArray { Count: 0 }) continue;
             throw new McpException("Migrate top-level skills and plugin bundles into Backend 2's tools array before running this agent.");
         }
+        AgentDefinitionImport.MigrateMcpClient(document);
         var agent = document.Deserialize<Agent>(JsonSerializerOptions.Web);
         return agent is not null && !string.IsNullOrWhiteSpace(agent.Name) ? agent : throw new McpException("The file is not an agent definition.");
     }

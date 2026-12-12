@@ -18,5 +18,6 @@
     <InternalsVisibleTo Include="Streaik.Agents.AspNetCore" />
     <InternalsVisibleTo Include="Streaik.Agents.Json" />
     <InternalsVisibleTo Include="Streaik.Agents.Blob" />
+    <InternalsVisibleTo Include="Streaik.Agents.Tests" />
   </ItemGroup>
 </Project>

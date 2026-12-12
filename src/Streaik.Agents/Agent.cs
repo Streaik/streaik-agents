@@ -43,10 +43,6 @@ public sealed class Agent
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public JsonElement? ResponseFormat { get; init; }
 
-    [JsonPropertyName("mcpClient")]
-    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
-    public AgentMcpClientPolicy? McpClient { get; init; }
-
     [JsonPropertyName("tools")]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public IReadOnlyList<JsonElement>? Tools { get => _tools; init => _tools = value; }
@@ -78,7 +74,8 @@ public sealed class Agent
     public Dictionary<string, JsonElement>? AdditionalProperties { get; init; }
 
     internal static bool IsRemovedField(string name) => name.Equals("mcpServers", StringComparison.OrdinalIgnoreCase)
-        || name.Equals("skills", StringComparison.OrdinalIgnoreCase) || name.Equals("plugins", StringComparison.OrdinalIgnoreCase);
+        || name.Equals("skills", StringComparison.OrdinalIgnoreCase) || name.Equals("plugins", StringComparison.OrdinalIgnoreCase)
+        || name.Equals("mcpClient", StringComparison.OrdinalIgnoreCase);
 
     // The prospective resource policy is checked before execution, not bound into completed tool receipts.
     internal Agent ForToolReplay()

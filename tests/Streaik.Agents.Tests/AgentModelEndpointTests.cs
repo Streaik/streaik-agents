@@ -17,7 +17,7 @@ public sealed class AgentModelEndpointTests
                 "providerMetadata":{"reasoning":{"effort":"low"},"opaque":[null,true,2]},
                 "providerHeaders":{"OpenAI-Beta":"sample","x-openai-key":"provider-secret"}},
                 {"id":"fireworks/routing","type":"decision"}],
-              "responseFormat":{"type":"json"},"mcpClient":{"policy":{"readOnlyHint":true}},
+              "responseFormat":{"type":"json"},
               "tools":[{"type":"web_search"},{"type":"skills","skills":[{"type":"skill_reference","skill_id":"openai/research"}]},
                 {"type":"mcp","server_label":"search","server_url":"https://search.example.test/mcp","authorization":"mcp-secret",
                  "headers":{"X-Private":"mcp-secret"},"execution":"server"},

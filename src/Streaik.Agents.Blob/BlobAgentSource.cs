@@ -61,7 +61,7 @@ public sealed class BlobAgentSource(BlobContainerClient container, string? prefi
         if (name is not null && !string.Equals(name, agentName, StringComparison.OrdinalIgnoreCase))
             throw new AgentRequestException("The definition name must match the name in the URL.");
         if (agent.AdditionalProperties?.Keys.Any(Agent.IsRemovedField) == true)
-            throw new AgentRequestException("The definition contains removed fields; use tools instead of mcpServers, skills or plugins.");
+            throw new AgentRequestException("The definition contains removed fields; configure MCP, skills and plugins in tools.");
         AgentRuntime.Validate(agent);
 
         return MutateAsync(async snapshot =>

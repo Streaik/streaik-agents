@@ -22,13 +22,5 @@
     "model": {
       "id": "mistral/voxtral-mini-tts-3-0"
     }
-  },
-  "mcpClient": {
-    "policy": {
-      "readOnlyHint": false,
-      "openWorldHint": true,
-      "idempotentHint": false,
-      "destructiveHint": true
-    }
   }
 }

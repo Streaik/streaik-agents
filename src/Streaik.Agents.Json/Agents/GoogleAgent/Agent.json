@@ -141,13 +141,5 @@
     "model": {
       "id": "google/gemini-3.8-flash-lite-tts"
     }
-  },
-  "mcpClient": {
-    "policy": {
-      "readOnlyHint": true,
-      "openWorldHint": true,
-      "idempotentHint": false,
-      "destructiveHint": false
-    }
   }
 }
