@@ -8,7 +8,7 @@ using WireMessage = Streaik.ChatCompletions.Models.ChatMessage;
 
 namespace Streaik.Agents;
 
-internal sealed class ChatCompletionsGatewayProtocol : NativeGatewayProtocol
+internal sealed class ChatCompletionsGatewayProtocol(JsonElement? responseFormat = null) : NativeGatewayProtocol
 {
     public const string Path = "v1/chat/completions";
     private const string GoogleReplayKey = "googleInteractionsReplay";
@@ -64,6 +64,11 @@ internal sealed class ChatCompletionsGatewayProtocol : NativeGatewayProtocol
         if (fields.Remove("tools", out var configured) && input.ToolMode is not (NoneChatToolMode or RequiredChatToolMode { RequiredFunctionName: not null }))
             MergeHostedTools(fields, configured, tools);
 
+        if (responseFormat is { } format)
+        {
+            fields.Remove("response_format");
+            fields["response_format"] = AgentStructuredOutput.ChatFormat(format);
+        }
         return EncodeWithOptions(new ChatCompletionOptions
         {
             Model = input.Model.Id!, Messages = messages, Stream = input.Stream, Store = false,
@@ -79,7 +84,7 @@ internal sealed class ChatCompletionsGatewayProtocol : NativeGatewayProtocol
                 RequiredChatToolMode => new ChatCompletionToolChoiceMode { Mode = "required" },
                 _ => null // The wire defaults to auto with tools, none without tools.
             },
-            ResponseFormat = input.Options?.ResponseFormat switch
+            ResponseFormat = (responseFormat is null ? input.Options?.ResponseFormat : null) switch
             {
                 ChatResponseFormatJson { Schema: { } schema } json => new ChatCompletionResponseFormatJsonSchema
                 { JsonSchema = new() { Name = json.SchemaName ?? "workflow_output", Schema = schema, Description = json.SchemaDescription } },

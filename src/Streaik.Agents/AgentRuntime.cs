@@ -95,16 +95,17 @@ public sealed partial class AgentRuntime(HttpClient gateway, HostedToolAccess? h
     {
         var definition = target.Definition;
         var transport = GetTransport(definition);
+        var responseFormat = AgentStructuredOutput.Read(definition.ResponseFormat);
         if (!standardProtocol && approvals is not null && GetTransport(definition) != Agent.DefaultTransport &&
             ResourceReadDefinition.ExecutableTools(target.Tools.Server).OfType<ApprovableHostedToolDefinition>().Any(tool => tool.RequireApproval is not McpApprovalPolicy.Never))
             throw NativeGatewayProtocol.Unsupported("Approval-enabled gateway tools require the Responses transport. Use 'never' to run them without a prompt.");
         IChatClient client = transport switch
         {
             Agent.DefaultTransport => new ResponsesChatClient(gateway, target.Model, target.Headers, defaults, accounting,
-                turn, target.Tools.Server, target.Tools.NativeMcp, approvals, reportHostedActivity, standardProtocol, target.Tools.LocalWait, forms),
-            MessagesGatewayProtocol.Path => new NativeGatewayChatClient(new MessagesGatewayProtocol(GetProvider(target.Model) == "anthropic"), gateway, target, defaults,
+                turn, target.Tools.Server, target.Tools.NativeMcp, approvals, reportHostedActivity, standardProtocol, target.Tools.LocalWait, forms, responseFormat),
+            MessagesGatewayProtocol.Path => new NativeGatewayChatClient(new MessagesGatewayProtocol(GetProvider(target.Model) == "anthropic", responseFormat), gateway, target, defaults,
                 accounting, turn, approvals?.Execution, reportHostedActivity, forms),
-            ChatCompletionsGatewayProtocol.Path => new NativeGatewayChatClient(new ChatCompletionsGatewayProtocol(), gateway, target, defaults,
+            ChatCompletionsGatewayProtocol.Path => new NativeGatewayChatClient(new ChatCompletionsGatewayProtocol(responseFormat), gateway, target, defaults,
                 accounting, turn, approvals?.Execution, reportHostedActivity, forms),
             _ => throw new InvalidOperationException("Agent transport was not registered.")
         };

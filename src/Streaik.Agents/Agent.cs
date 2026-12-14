@@ -38,7 +38,7 @@ public sealed class Agent
     [JsonPropertyName("argumentHint")]
     public string? ArgumentHint { get; init; }
 
-    // Keep portable configuration for features this runtime does not execute yet.
+    // The portable Responses text.format object, independent of the selected transport.
     [JsonPropertyName("responseFormat")]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public JsonElement? ResponseFormat { get; init; }

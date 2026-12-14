@@ -8,7 +8,7 @@ using Streaik.Tools;
 
 namespace Streaik.Agents;
 
-internal sealed class MessagesGatewayProtocol(bool anthropic) : NativeGatewayProtocol
+internal sealed class MessagesGatewayProtocol(bool anthropic, JsonElement? responseFormat = null) : NativeGatewayProtocol
 {
     public const string Path = "v1/messages";
     private const int DefaultMaxTokens = 4096;
@@ -82,7 +82,9 @@ internal sealed class MessagesGatewayProtocol(bool anthropic) : NativeGatewayPro
             Name = named, DisableParallelToolUse = parallel is { } allowed ? !allowed : null
         };
         MessagesOutputConfig? output = null;
-        if (input.Options?.ResponseFormat is ChatResponseFormatJson json)
+        if (responseFormat is { } format)
+            fields["output_config"] = AgentStructuredOutput.WithFormat(fields.GetValueOrDefault("output_config"), AgentStructuredOutput.MessagesFormat(format));
+        else if (input.Options?.ResponseFormat is ChatResponseFormatJson json)
         {
             if (json.Schema is not { } schema) throw Unsupported("Structured JSON output on Messages requires a JSON Schema.");
             try { output = fields.GetValueOrDefault("output_config").ValueKind == JsonValueKind.Object

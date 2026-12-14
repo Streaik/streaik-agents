@@ -12,7 +12,8 @@ namespace Streaik.Agents;
 internal sealed class ResponsesChatClient(HttpClient gateway, AgentModel model, IReadOnlyDictionary<string, string>? headers,
     ChatOptions? defaults = null, AgentRunAccounting? accounting = null, HostedToolTurn? hosted = null,
     HostedToolDefinition[]? gatewayTools = null, ResponseToolDefinition[]? nativeTools = null, AgentMcpApprovals? approvals = null,
-    bool reportHostedActivity = false, bool standardProtocol = false, WaitToolDefinition? wait = null, AgentMcpForms? forms = null) : IChatClient
+    bool reportHostedActivity = false, bool standardProtocol = false, WaitToolDefinition? wait = null, AgentMcpForms? forms = null,
+    JsonElement? responseFormat = null) : IChatClient
 {
     private const int MaximumToolRounds = 12;
     private static readonly HashSet<string> ProtectedFields = new(StringComparer.OrdinalIgnoreCase)
@@ -585,7 +586,7 @@ internal sealed class ResponsesChatClient(HttpClient gateway, AgentModel model, 
                 NoneChatToolMode => "none",
                 _ => null
             },
-            Text = options?.ResponseFormat switch
+            Text = (responseFormat is null ? options?.ResponseFormat : null) switch
             {
                 ChatResponseFormatJson { Schema: { } schema } json => new
                 {
@@ -608,13 +609,13 @@ internal sealed class ResponsesChatClient(HttpClient gateway, AgentModel model, 
             (request.AdditionalProperties ??= [])[AgentExecutionApproval.ProofsKey] = JsonSerializer.SerializeToElement(continuation.Proofs, ResponseJson.Default);
         if (continuation.History.Count != 0)
             (request.AdditionalProperties ??= [])[AgentExecutionApproval.HistoryKey] = JsonSerializer.SerializeToElement(continuation.History, ResponseJson.Default);
-        if (model.ProviderMetadata is not { Count: > 0 } metadata) return request;
+        if (responseFormat is null && model.ProviderMetadata is not { Count: > 0 }) return request;
 
         // Configured options are native request fields, not application metadata. Deserialize the merged
         // object so known fields remain typed and unknown ones become root extension data. Runtime values win.
         var fields = new Dictionary<string, JsonElement>(StringComparer.OrdinalIgnoreCase);
         var native = new Dictionary<string, JsonElement>(StringComparer.Ordinal);
-        foreach (var (name, value) in metadata)
+        foreach (var (name, value) in model.ProviderMetadata ?? [])
         {
             if (anthropic && name == "tools" && enableTools) native[name] = value;
             else if (ProtectedFields.Contains(name) || (wait is not null || browserWait) && name is ("multi_agent" or "multiAgent")) continue;
@@ -622,11 +623,21 @@ internal sealed class ResponsesChatClient(HttpClient gateway, AgentModel model, 
             else if (name != "max_tokens") native[name] = value;
         }
         if (anthropic && request.MaxOutputTokens is null && !fields.ContainsKey("max_output_tokens")
-            && metadata.TryGetValue("max_tokens", out var limit))
+            && model.ProviderMetadata?.TryGetValue("max_tokens", out var limit) == true)
         {
             if (limit.ValueKind != JsonValueKind.Number || !limit.TryGetInt32(out var max) || max <= 0)
                 throw new AgentRequestException("Anthropic requires a positive max_tokens value.", "invalid_agent_model_options");
             request.MaxOutputTokens = max;
+        }
+        if (responseFormat is { } format)
+        {
+            if (anthropic)
+            {
+                // This gateway bridge takes Anthropic-specific output and thinking options together.
+                native["output_config"] = AgentStructuredOutput.WithFormat(native.GetValueOrDefault("output_config"), AgentStructuredOutput.MessagesFormat(format));
+                if (!fields.ContainsKey("max_output_tokens")) request.MaxOutputTokens ??= 4096;
+            }
+            else request.Text = AgentStructuredOutput.WithFormat(fields.GetValueOrDefault("text"), format);
         }
         if (native.Count != 0) fields["anthropic"] = JsonSerializer.SerializeToElement(native, ResponseJson.Default);
         if (!enableTools)
