@@ -167,7 +167,9 @@ internal sealed class ResponsesChatClient(HttpClient gateway, AgentModel model, 
             {
                 Role = ChatRole.Assistant, ModelId = result.Model, ResponseId = result.Id,
                 FinishReason = IsOutputLimit(result) ? ChatFinishReason.Length
-                    : calls.Count == 0 && review.Count == 0 ? ChatFinishReason.Stop : ChatFinishReason.ToolCalls
+                    : calls.Count == 0 && review.Count == 0 ? ChatFinishReason.Stop : ChatFinishReason.ToolCalls,
+                // Local UI checks can see native generated images without changing the stream or replay content.
+                RawRepresentation = reportHostedActivity && result.OutputItems.Any(item => item is ResponseImageGenerationCallItem) ? result : null
             };
             foreach (var call in calls) terminal.Contents.Add(call);
             foreach (var item in review) terminal.Contents.Add(item);

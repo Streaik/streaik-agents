@@ -189,7 +189,8 @@ public static class AgentEndpoints
             var forms = interactiveForms && formRequest is not null ? new AgentFormExchange(context, formRequest, body, primary) : null;
             var formRun = forms is null ? null : await forms.OpenAsync(ct);
             if (standard) protocolOutput = new(context.Response, protocol, model, ct, accounting, clock, started, input.IncludeUsage);
-            else output = new(context.Response, model, ui, ct, accounting, clock, started, input.Browser?.Signer, formUiContinuation ?? input.UiContinuationId);
+            else output = new(context.Response, model, ui, ct, accounting, clock, started, input.Browser?.Signer, formUiContinuation ?? input.UiContinuationId,
+                ui && input.Agents.Count == 1 ? AgentLocalEvaluation.Create(primary.Definition.Evaluations, input.Messages) : null);
             try
             {
             if (!input.Stream && participants.Count == 1 && exchange is null)

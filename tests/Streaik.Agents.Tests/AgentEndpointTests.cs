@@ -11,12 +11,87 @@ public sealed class AgentEndpointTests
 {
     private const string Chat = "/api/chat";
     private const string Responses = "/v1/responses";
+    private static readonly object ChatMessages = new[] { new { id = "user1", role = "user", parts = new[] { new { type = "text", text = "Say hi" } } } };
     private static readonly object ChatBody = new
     {
         model = "GreetingAgent",
-        messages = new[] { new { id = "user1", role = "user", parts = new[] { new { type = "text", text = "Say hi" } } } }
+        messages = ChatMessages
     };
     private static readonly object ResponseBody = new { model = "GreetingAgent", input = "Say hi" };
+
+    [Theory]
+    [InlineData("  TOKEN ready 😀  ", 14, false, true, true)]
+    [InlineData("  TOKEN ready 😀  ", 15, true, false, false)]
+    [InlineData("   ", 1, false, false, false)]
+    [InlineData("token", 1, false, true, false)]
+    public async Task Hosted_local_tests_use_framework_checks_on_one_completed_reply(string text, int minLength,
+        bool caseSensitive, bool nonEmpty, bool keywords)
+    {
+        await using var host = await TestAgentHost.StartAsync();
+        host.Gateway.Respond = call => GatewayFixture.Text(call, text);
+        var agent = new
+        {
+            name = "Tested", model = new { id = "openai/test" }, evaluations = new
+            {
+                localEvaluator = new
+                {
+                    nonEmpty = new { minLength }, keywordCheck = new { keywords = new[] { "token", "ready", " " }, caseSensitive },
+                    toolCallsPresent = true, toolCalledCheck = new { toolNames = new[] { "lookup" } }, hasImageContent = true
+                }
+            }
+        };
+        using var response = await host.Client.SendAsync(TestAgentHost.Post(Chat, new { agent, messages = ChatMessages }, "alice-key"));
+        var wire = await response.Content.ReadAsStringAsync();
+        Assert.True(response.IsSuccessStatusCode, wire);
+        var checks = EvaluationChecks(Events(wire, out var done));
+        Assert.True(done);
+        Assert.Equal(nonEmpty, checks.GetProperty("nonEmpty").GetBoolean());
+        Assert.Equal(keywords, checks.GetProperty("keywordCheck").GetBoolean());
+        Assert.False(checks.GetProperty("toolCallsPresent").GetBoolean());
+        Assert.False(checks.GetProperty("toolCalledCheck").GetBoolean());
+        Assert.False(checks.GetProperty("hasImageContent").GetBoolean());
+        Assert.DoesNotContain("evaluations", Assert.Single(host.Gateway.Calls).Body.GetRawText());
+    }
+
+    [Fact]
+    public async Task Hosted_image_check_recognizes_native_generated_images_without_adding_them_to_the_wire()
+    {
+        await using var host = await TestAgentHost.StartAsync();
+        host.Gateway.Respond = call => GatewayFixture.Complete(call, [new
+        {
+            type = "image_generation_call", id = "image_fixture", status = "completed", result = "aW1hZ2U=", output_format = "png"
+        }]);
+        var agent = new { name = "ImageTest", model = new { id = "openai/test" }, evaluations = new { localEvaluator = new { hasImageContent = true } } };
+        using var response = await host.Client.SendAsync(TestAgentHost.Post(Chat, new { agent, messages = ChatMessages }, "alice-key"));
+        var wire = await response.Content.ReadAsStringAsync();
+        Assert.True(response.IsSuccessStatusCode, wire);
+        Assert.True(EvaluationChecks(Events(wire, out _)).GetProperty("hasImageContent").GetBoolean());
+        Assert.DoesNotContain("aW1hZ2U=", wire);
+    }
+
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public async Task Evaluations_are_not_emitted_for_truncated_ui_replies_or_native_protocols(bool ui, bool completed)
+    {
+        await using var host = await TestAgentHost.StartAsync();
+        var agent = new { name = "Tested", transport = ui ? "v1/chat/completions" : "v1/responses",
+            model = new { id = "openai/test" }, evaluations = new { localEvaluator = new { nonEmpty = new { minLength = 1 } } } };
+        host.Gateway.Respond = call => completed ? GatewayFixture.Text(call, "Hello there")
+            : GatewayFixture.Native(call, limit: true);
+        using var response = await host.Client.SendAsync(ui ? TestAgentHost.Post(Chat, new { agent, messages = ChatMessages }, "alice-key")
+            : TestAgentHost.Post(Responses, new { agent, input = "Say hi" }, "alice-key"));
+        var wire = await response.Content.ReadAsStringAsync();
+        Assert.True(response.IsSuccessStatusCode, wire);
+        if (ui)
+        {
+            var events = Events(wire, out var done);
+            Assert.True(done);
+            Assert.Equal("Hello there", string.Concat(events.Where(part => EventType(part) == "text-delta").Select(part => part.GetProperty("delta").GetString())));
+        }
+        else Assert.Contains("Hello there", wire);
+        Assert.DoesNotContain("evaluations", wire);
+    }
 
     [Theory]
     [InlineData(true, true)]
@@ -525,7 +600,8 @@ public sealed class AgentEndpointTests
     {
         await using var host = await TestAgentHost.StartAsync();
         var request = JsonNode.Parse($$$"""
-            {"agent":{"name":"Browser","transport":"{{{transport}}}","model":{"id":"openai/test"}},
+            {"agent":{"name":"Browser","transport":"{{{transport}}}","model":{"id":"openai/test"},
+              "evaluations":{"localEvaluator":{"toolCallsPresent":true,"toolCalledCheck":{"toolNames":["BROWSER_LOOKUP","missing"],"mode":"Any"} } } },
              "id":"test-browser","tools":[{"name":"browser_lookup","inputSchema":{"type":"object"}}],
              "messages":[{"id":"u","role":"user","parts":[{"type":"text","text":"look up"}]}]}
             """)!;
@@ -544,6 +620,7 @@ public sealed class AgentEndpointTests
         var wire = await first.Content.ReadAsStringAsync();
         Assert.True(first.IsSuccessStatusCode, wire);
         var events = Events(wire, out _);
+        Assert.DoesNotContain("evaluations", wire);
         var call = Assert.Single(events, part => EventType(part) == "tool-input-available");
         var approval = Assert.Single(events, part => EventType(part) == "tool-approval-request");
         Assert.False(call.GetProperty("providerExecuted").GetBoolean());
@@ -555,7 +632,14 @@ public sealed class AgentEndpointTests
                 ["signature"] = approval.GetProperty("signature").GetString(), ["approved"] = approved } };
         request["messages"]!.AsArray().Add(new JsonObject { ["id"] = "a", ["role"] = "assistant", ["parts"] = new JsonArray(invocation) });
         using var resumed = await host.Client.SendAsync(TestAgentHost.Post(Chat, request, "alice-key"));
-        Assert.Contains("done", await resumed.Content.ReadAsStringAsync());
+        var final = await resumed.Content.ReadAsStringAsync();
+        Assert.Contains("done", final);
+        if (!mistralReference)
+        {
+            var checks = EvaluationChecks(Events(final, out _));
+            Assert.True(checks.GetProperty("toolCallsPresent").GetBoolean());
+            Assert.True(checks.GetProperty("toolCalledCheck").GetBoolean());
+        }
         var upstream = host.Gateway.Calls.ToArray();
         Assert.All(upstream, upstreamCall => Assert.Equal($"/base/{transport}", upstreamCall.Endpoint.AbsolutePath));
         if (mistralReference)
@@ -930,6 +1014,9 @@ public sealed class AgentEndpointTests
 
     private static string? OutputText(JsonElement response) => response.GetProperty("output")[0].GetProperty("content")[0].GetProperty("text").GetString();
     private static string? EventType(JsonElement value) => value.GetProperty("type").GetString();
+    private static JsonElement EvaluationChecks(JsonElement[] events)
+        => Assert.Single(events, part => EventType(part) == "message-metadata" && part.GetProperty("messageMetadata").TryGetProperty("evaluations", out _))
+            .GetProperty("messageMetadata").GetProperty("evaluations").GetProperty("localEvaluator");
     private static JsonElement[] Events(string stream, out bool done)
     {
         var data = stream.Split('\n').Where(line => line.StartsWith("data: ", StringComparison.Ordinal)).Select(line => line[6..]).ToArray();

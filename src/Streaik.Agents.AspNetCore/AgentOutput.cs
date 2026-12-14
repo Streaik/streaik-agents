@@ -13,7 +13,8 @@ using Streaik.Vercel.Security;
 namespace Streaik.Agents.AspNetCore;
 
 internal sealed class AgentOutput(HttpResponse response, string name, bool ui, CancellationToken cancellationToken,
-    AgentRunAccounting accounting, TimeProvider clock, long? started, ToolApprovalSigner? signer, string? uiContinuationId)
+    AgentRunAccounting accounting, TimeProvider clock, long? started, ToolApprovalSigner? signer, string? uiContinuationId,
+    AgentLocalEvaluation? evaluation = null)
 {
     private readonly string _id = $"resp_{Guid.NewGuid():N}";
     private readonly string _messageId = $"msg_{Guid.NewGuid():N}";
@@ -71,6 +72,7 @@ internal sealed class AgentOutput(HttpResponse response, string name, bool ui, C
 
     public async Task WriteAsync(AgentResponseUpdate update)
     {
+        evaluation?.Observe(update);
         foreach (var part in update.Contents)
         {
             if (ui && part is BrowserAsyncCapture captured)
@@ -129,6 +131,16 @@ internal sealed class AgentOutput(HttpResponse response, string name, bool ui, C
         {
             if (_text.Length != 0) await EventAsync(new TextEndUIMessageStreamPart { Id = _messageId });
             await EventAsync(new { type = "finish-step" });
+            if (evaluation is not null && _browserCalls.Count == 0 && !_review && !inputRequired)
+            {
+                Dictionary<string, bool>? checks = null;
+                try { checks = await evaluation.CompleteAsync(name, cancellationToken); }
+                catch (Exception) when (!cancellationToken.IsCancellationRequested) { /* Local tests must not fail the reply. */ }
+                if (checks is { Count: > 0 }) await EventAsync(new MessageMetadataUIPart
+                {
+                    MessageMetadata = new() { ["evaluations"] = new { localEvaluator = checks } }
+                });
+            }
             var (usage, cost) = accounting.Snapshot();
             await EventAsync(new FinishUIPart
             {
