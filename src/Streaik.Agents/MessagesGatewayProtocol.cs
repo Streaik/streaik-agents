@@ -165,6 +165,7 @@ internal sealed class MessagesGatewayProtocol(bool anthropic, JsonElement? respo
         await foreach (var data in Frames(stream, ct))
         {
             using var json = JsonDocument.Parse(data);
+            if (McpContextContent.ReadFrame(json.RootElement, out var contextBlocks)) { round.McpContext = contextBlocks; continue; }
             if (HasError(json.RootElement)) throw failure(ErrorMessage(json.RootElement));
             var part = json.RootElement.Deserialize<MessageStreamPart>(MessagesJson.Default) ?? throw InvalidReply();
             if (part.Type == "error") throw failure(part.Error?.Message);

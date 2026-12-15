@@ -56,7 +56,7 @@ public sealed partial class AgentRuntime
     internal async IAsyncEnumerable<AgentResponseUpdate> RunWorkflowAsync(AgentWorkflow workflow,
         IReadOnlyList<AgentRunTarget> targets, List<ChatMessage> messages, ChatOptions? options, bool stream,
         [EnumeratorCancellation] CancellationToken ct, AgentRunAccounting accounting, bool reportHostedActivity = false,
-        bool standardProtocol = false, WorkflowToolExchange? exchange = null)
+        bool standardProtocol = false, WorkflowToolExchange? exchange = null, bool reportMcpContext = false)
     {
         await using var turns = new WorkflowToolTurns();
         var agents = new List<AIAgent>(targets.Count);
@@ -73,7 +73,7 @@ public sealed partial class AgentRuntime
                 defaults.ToolMode = null;
             }
             agents.Add(CreateAgent(target, turn, defaults, accounting, reportHostedActivity: reportHostedActivity,
-                standardProtocol: standardProtocol, agentId: exchange is null ? null : $"streaik-agent-{agents.Count}"));
+                standardProtocol: standardProtocol, agentId: exchange is null ? null : $"streaik-agent-{agents.Count}", reportMcpContext: reportMcpContext));
         }
         // The built-in hosts turn unmatched function calls into external requests by default.
         // InterceptUnterminatedFunctionCalls would route them inside the graph instead.
@@ -112,6 +112,9 @@ public sealed partial class AgentRuntime
                     break;
                 case WorkflowErrorEvent error:
                     throw error.Exception ?? new InvalidOperationException("The workflow failed.");
+                case AgentResponseUpdateEvent { Update: var context } when reportMcpContext && context.Contents.OfType<McpContextContent>().Any():
+                    yield return new AgentResponseUpdate { Contents = context.Contents.OfType<McpContextContent>().Cast<AIContent>().ToList() };
+                    break;
                 case AgentResponseUpdateEvent { Update: var activity } when reportHostedActivity
                     && activity.Contents.OfType<HostedToolActivityContent>().Any():
                     yield return new AgentResponseUpdate { Contents = activity.Contents.OfType<HostedToolActivityContent>().Cast<AIContent>().ToList() };

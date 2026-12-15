@@ -83,15 +83,17 @@ public sealed partial class AgentRuntime(HttpClient gateway, HostedToolAccess? h
 
     internal async IAsyncEnumerable<AgentResponseUpdate> StreamResolvedAsync(AgentRunTarget target, IEnumerable<ChatMessage> messages, ChatOptions? options,
         [EnumeratorCancellation] CancellationToken cancellationToken, AgentMcpApprovals? approvals = null, bool reportHostedActivity = false,
-        AgentRunAccounting? accounting = null, bool standardProtocol = false, AgentMcpForms? forms = null)
+        AgentRunAccounting? accounting = null, bool standardProtocol = false, AgentMcpForms? forms = null, bool reportMcpContext = false)
     {
         await using var turn = await OpenToolsAsync(target, cancellationToken, !standardProtocol && approvals is not null, forms is not null);
-        await foreach (var update in CreateAgent(target, turn, accounting: accounting, approvals: approvals, reportHostedActivity: reportHostedActivity, standardProtocol: standardProtocol, forms: forms).RunStreamingAsync(messages,
+        await foreach (var update in CreateAgent(target, turn, accounting: accounting, approvals: approvals, reportHostedActivity: reportHostedActivity,
+            standardProtocol: standardProtocol, forms: forms, reportMcpContext: reportMcpContext).RunStreamingAsync(messages,
             options: options is null ? null : new ChatClientAgentRunOptions(options), cancellationToken: cancellationToken)) yield return update;
     }
 
     private ChatClientAgent CreateAgent(AgentRunTarget target, HostedToolTurn? turn, ChatOptions? defaults = null, AgentRunAccounting? accounting = null,
-        AgentMcpApprovals? approvals = null, bool reportHostedActivity = false, bool standardProtocol = false, string? agentId = null, AgentMcpForms? forms = null)
+        AgentMcpApprovals? approvals = null, bool reportHostedActivity = false, bool standardProtocol = false, string? agentId = null, AgentMcpForms? forms = null,
+        bool reportMcpContext = false)
     {
         var definition = target.Definition;
         var transport = GetTransport(definition);
@@ -102,11 +104,11 @@ public sealed partial class AgentRuntime(HttpClient gateway, HostedToolAccess? h
         IChatClient client = transport switch
         {
             Agent.DefaultTransport => new ResponsesChatClient(gateway, target.Model, target.Headers, defaults, accounting,
-                turn, target.Tools.Server, target.Tools.NativeMcp, approvals, reportHostedActivity, standardProtocol, target.Tools.LocalWait, forms, responseFormat),
+                turn, target.Tools.Server, target.Tools.NativeMcp, approvals, reportHostedActivity, standardProtocol, target.Tools.LocalWait, forms, responseFormat, reportMcpContext),
             MessagesGatewayProtocol.Path => new NativeGatewayChatClient(new MessagesGatewayProtocol(GetProvider(target.Model) == "anthropic", responseFormat), gateway, target, defaults,
-                accounting, turn, approvals?.Execution, reportHostedActivity, forms),
+                accounting, turn, approvals?.Execution, reportHostedActivity, forms, reportMcpContext),
             ChatCompletionsGatewayProtocol.Path => new NativeGatewayChatClient(new ChatCompletionsGatewayProtocol(responseFormat), gateway, target, defaults,
-                accounting, turn, approvals?.Execution, reportHostedActivity, forms),
+                accounting, turn, approvals?.Execution, reportHostedActivity, forms, reportMcpContext),
             _ => throw new InvalidOperationException("Agent transport was not registered.")
         };
         var agentOptions = standardProtocol ? defaults?.Clone() ?? new ChatOptions() : new ChatOptions();

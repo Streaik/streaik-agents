@@ -439,6 +439,8 @@ public sealed class AgentEndpointTests
         host.Gateway.RespondAsync = async (call, ct) =>
         {
             if (call.Body.ValueKind != JsonValueKind.Object) return GatewayFixture.Reply("""{"object":"list","data":[]}""");
+            Assert.Contains("Use the inventory reference.", call.Body.GetRawText());
+            Assert.Contains("modelContextProtocolServer", call.Body.GetRawText());
             var tools = call.Body.GetProperty("tools").EnumerateArray().ToArray();
             var lookup = Assert.Single(tools, tool => tool.GetProperty("name").ValueEquals(HostedToolTurn.McpFunctionName("", "inventory", "lookup")));
             var name = lookup.GetProperty("name").GetString()!;
@@ -486,9 +488,17 @@ public sealed class AgentEndpointTests
                     return messages ? GatewayFixture.Native(call, text: "Inventory checked.") : GatewayFixture.Text(call, "Inventory checked.");
             }
         };
-        using var response = await host.Client.SendAsync(TestAgentHost.Post(Chat, request, TestAgentHost.Token("alice")), deadline.Token);
+        using var submitted = TestAgentHost.Post(Chat, request, TestAgentHost.Token("alice"));
+        submitted.Headers.Add(McpContextBlock.RequestHeader, "1");
+        using var response = await host.Client.SendAsync(submitted, deadline.Token);
         var body = await response.Content.ReadAsStringAsync(deadline.Token);
-        var text = string.Concat(Events(body, out _).Where(part => EventType(part) == "text-delta").Select(part => part.GetProperty("delta").GetString()));
+        var events = Events(body, out _).ToArray();
+        var snapshot = Assert.Single(events, part => EventType(part) == McpContextBlock.UiPartType);
+        Assert.True(snapshot.GetProperty("transient").GetBoolean());
+        var data = snapshot.GetProperty("data");
+        Assert.Equal("agent", data.GetProperty("location").GetString());
+        Assert.Equal("Use the inventory reference.", Assert.Single(data.GetProperty("blocks").EnumerateArray()).GetProperty("instructions").GetString());
+        var text = string.Concat(events.Where(part => EventType(part) == "text-delta").Select(part => part.GetProperty("delta").GetString()));
         Assert.True(text == "Inventory checked.", $"Round {round}: {body}");
         Assert.Equal(3, round);
         Assert.Equal(1, executions);
@@ -506,7 +516,7 @@ public sealed class AgentEndpointTests
             var result = method switch
             {
                 "initialize" when resourceRead is not null => """{"protocolVersion":"2025-06-18","capabilities":{"tools":{},"resources":{}},"serverInfo":{"name":"inventory","version":"1"}}""",
-                "initialize" => """{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"inventory","version":"1"}}""",
+                "initialize" => """{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"inventory","version":"1"},"instructions":"Use the inventory reference."}""",
                 "tools/list" => """{"tools":[{"name":"lookup","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":true}},{"name":"update","inputSchema":{"type":"object"}}]}""",
                 "tools/call" => """{"content":[{"type":"text","text":"inventory result"}]}""",
                 "resources/read" when resourceRead is not null => """{"contents":[{"uri":"fixture://inventory","text":"Agent resource body"}]}""",

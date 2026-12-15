@@ -210,10 +210,12 @@ public static class AgentEndpoints
                 return;
             }
 
+            var reportMcpContext = input.Stream && context.Request.Headers[Streaik.Tools.McpContextBlock.RequestHeader] == "1";
             var updates = participants.Count == 1 && exchange is null
-                ? runtime.StreamResolvedAsync(primary, input.Messages, input.Options, ct, input.Mcp, reportHostedActivity: ui, accounting: accounting, standardProtocol: standard, forms: formRun)
+                ? runtime.StreamResolvedAsync(primary, input.Messages, input.Options, ct, input.Mcp, reportHostedActivity: ui, accounting: accounting,
+                    standardProtocol: standard, forms: formRun, reportMcpContext: reportMcpContext)
                 : runtime.RunWorkflowAsync(input.Workflow, targets, input.Messages.ToList(), input.Options, input.Stream, ct, accounting,
-                    reportHostedActivity: ui, standardProtocol: standard, exchange: exchange);
+                    reportHostedActivity: ui, standardProtocol: standard, exchange: exchange, reportMcpContext: reportMcpContext);
             if (protocolOutput is not null && (!input.Stream || exchange is not null))
             {
                 var text = new StringBuilder();

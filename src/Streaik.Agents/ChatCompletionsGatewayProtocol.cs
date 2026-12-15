@@ -182,6 +182,7 @@ internal sealed class ChatCompletionsGatewayProtocol(JsonElement? responseFormat
                 yield break;
             }
             using var json = JsonDocument.Parse(data);
+            if (McpContextContent.ReadFrame(json.RootElement, out var blocks)) { round.McpContext = blocks; continue; }
             if (HasError(json.RootElement)) throw failure(ErrorMessage(json.RootElement));
             var chunk = json.RootElement.Deserialize<ChatCompletionUpdate>(JsonSerializerOptions.Web) ?? throw InvalidReply();
             round.Id ??= chunk.Id;

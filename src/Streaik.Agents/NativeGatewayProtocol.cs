@@ -33,6 +33,7 @@ internal sealed class NativeRound
     public ResponseUsage? Usage { get; set; }
     public JsonElement Gateway { get; set; }
     public AIContent? Replay { get; set; }
+    public Streaik.Tools.McpContextBlock[]? McpContext { get; set; }
 }
 
 internal abstract class NativeGatewayProtocol

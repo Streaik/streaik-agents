@@ -13,7 +13,7 @@ internal sealed class ResponsesChatClient(HttpClient gateway, AgentModel model, 
     ChatOptions? defaults = null, AgentRunAccounting? accounting = null, HostedToolTurn? hosted = null,
     HostedToolDefinition[]? gatewayTools = null, ResponseToolDefinition[]? nativeTools = null, AgentMcpApprovals? approvals = null,
     bool reportHostedActivity = false, bool standardProtocol = false, WaitToolDefinition? wait = null, AgentMcpForms? forms = null,
-    JsonElement? responseFormat = null) : IChatClient
+    JsonElement? responseFormat = null, bool reportMcpContext = false) : IChatClient
 {
     private const int MaximumToolRounds = 12;
     private static readonly HashSet<string> ProtectedFields = new(StringComparer.OrdinalIgnoreCase)
@@ -83,13 +83,17 @@ internal sealed class ResponsesChatClient(HttpClient gateway, AgentModel model, 
             yield return new ChatResponseUpdate { Role = ChatRole.Assistant, Contents = [receipt] };
         continuation.Receipts.Clear();
         var relay = reportHostedActivity && gatewayTools is { Length: > 0 } && options?.ToolMode is not NoneChatToolMode;
+        var relayContext = reportMcpContext && gatewayTools is { Length: > 0 } && options?.ToolMode is not NoneChatToolMode;
         var streamHeaders = headers;
-        if (relay)
+        if (relay || relayContext)
         {
-            var withActivity = new Dictionary<string, string>(headers ?? AgentRuntime.EmptyHeaders, StringComparer.OrdinalIgnoreCase)
-                { [HostedToolActivity.ResponsesHeader] = "1" };
+            var withActivity = new Dictionary<string, string>(headers ?? AgentRuntime.EmptyHeaders, StringComparer.OrdinalIgnoreCase);
+            if (relay) withActivity[HostedToolActivity.ResponsesHeader] = "1";
+            if (relayContext) withActivity[McpContextBlock.RequestHeader] = "1";
             streamHeaders = withActivity;
         }
+        if (reportMcpContext && hosted?.McpContext is { Count: > 0 } local && options?.ToolMode is not NoneChatToolMode)
+            yield return new ChatResponseUpdate { Role = ChatRole.Assistant, Contents = [new McpContextContent("agent", local)] };
         for (var round = 0; ; round++)
         {
             var hasText = false;
@@ -103,6 +107,9 @@ internal sealed class ResponsesChatClient(HttpClient gateway, AgentModel model, 
                     hasText = true;
                     yield return new ChatResponseUpdate(ChatRole.Assistant, delta.Delta);
                 }
+                else if (relayContext && part is ResponseUnknownEvent { Type: McpContextBlock.StreamType, Data: { } contextData } &&
+                    McpContextContent.ReadBlocks(contextData.GetValueOrDefault("blocks")) is { } contextBlocks)
+                    yield return new ChatResponseUpdate { Role = ChatRole.Assistant, Contents = [new McpContextContent("gateway", contextBlocks)] };
                 else if (part is ResponseCompleted completed) { result = completed.Response; break; }
                 else if (part is ResponseIncompleteEvent incomplete && IsOutputLimit(incomplete.Response)) { result = incomplete.Response; break; }
                 else if (part is ResponseFailed failed) throw UpstreamFailure(failed.Response.Error?.Message);

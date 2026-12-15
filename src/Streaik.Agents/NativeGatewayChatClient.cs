@@ -13,7 +13,7 @@ namespace Streaik.Agents;
 // Shared Microsoft.Extensions.AI side of both native gateway transports. The codecs own the wire shapes.
 internal sealed class NativeGatewayChatClient(NativeGatewayProtocol protocol, HttpClient gateway, AgentRunTarget target,
     ChatOptions? defaults, AgentRunAccounting? accounting, HostedToolTurn? hosted, AgentExecutionApproval? execution,
-    bool reportHostedActivity, AgentMcpForms? forms = null) : IChatClient
+    bool reportHostedActivity, AgentMcpForms? forms = null, bool reportMcpContext = false) : IChatClient
 {
     private const int MaximumToolRounds = 12;
     private static readonly JsonElement DeniedMcp = JsonSerializer.SerializeToElement("The user declined to run the MCP tool.");
@@ -65,6 +65,8 @@ internal sealed class NativeGatewayChatClient(NativeGatewayProtocol protocol, Ht
         var history = await BuildHistoryAsync(resumed ? [] : messages, options, cancellationToken);
         await using var run = OpenAsyncRun(history.Messages, options, cancellationToken);
         foreach (var receipt in history.Receipts) yield return Update(receipt);
+        if (reportMcpContext && hosted?.McpContext is { Count: > 0 } local && options?.ToolMode is not NoneChatToolMode)
+            yield return Update(new McpContextContent("agent", local));
         UsageDetails? usage = null;
         for (var round = 0; ; round++)
         {
@@ -77,6 +79,7 @@ internal sealed class NativeGatewayChatClient(NativeGatewayProtocol protocol, Ht
                 yield return new ChatResponseUpdate(ChatRole.Assistant, delta) { ModelId = result.Model, ResponseId = result.Id };
             }
             result.Text = text.ToString();
+            if (reportMcpContext && result.McpContext is { Length: > 0 } mcpBlocks) yield return Update(new McpContextContent("gateway", mcpBlocks));
             await CheckGatewayFormAsync(input, result, cancellationToken);
             var calls = ReadCalls(input, result, round);
             Account(result, ref usage);
@@ -137,6 +140,7 @@ internal sealed class NativeGatewayChatClient(NativeGatewayProtocol protocol, Ht
     {
         using var timeout = Timeout(ct);
         using var request = protocol.CreateRequest(gateway, target.Headers, input);
+        if (reportMcpContext && target.Tools.Server.Length > 0) request.Headers.TryAddWithoutValidation(McpContextBlock.RequestHeader, "1");
         await ApplyFormHistoryAsync(request, timeout.Token);
         using var response = await gateway.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, timeout.Token);
         await NativeGatewayProtocol.EnsureSuccessAsync(response, Sanitize, timeout.Token);

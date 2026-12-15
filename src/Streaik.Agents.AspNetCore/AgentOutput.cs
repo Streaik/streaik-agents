@@ -77,6 +77,17 @@ internal sealed class AgentOutput(HttpResponse response, string name, bool ui, C
         {
             if (ui && part is BrowserAsyncCapture captured)
                 await EventAsync(new MessageMetadataUIPart { MessageMetadata = new() { [BrowserAsyncCapture.CaptureKey] = captured.Value } });
+            if (part is McpContextContent context)
+            {
+                if (ui) await EventAsync<UIMessagePart>(new DataUIPart { Type = McpContextBlock.UiPartType, Transient = true,
+                    Data = JsonSerializer.SerializeToElement(new { context.Location, context.Blocks }, McpContextBlock.Json) });
+                else
+                {
+                    const string type = McpContextBlock.StreamType;
+                    var data = JsonSerializer.Serialize(new { type, location = context.Location, blocks = context.Blocks }, McpContextBlock.Json);
+                    await SendAsync($"event: {type}\ndata: {data}\n\n");
+                }
+            }
             if (ui && part is HostedToolActivityContent hosted)
                 await EventAsync<UIMessagePart>(hosted.Activity switch
                 {

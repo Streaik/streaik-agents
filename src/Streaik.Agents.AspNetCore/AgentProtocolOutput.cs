@@ -69,7 +69,12 @@ internal sealed class AgentProtocolOutput(HttpResponse response, AgentEndpointPr
         if (update.RawRepresentation is ChatResponseUpdate { FinishReason: { } finish }) _finishReason = finish;
         foreach (var content in update.Contents)
         {
-            if (content is TextContent { Text.Length: > 0 } text)
+            if (content is McpContextContent context)
+            {
+                const string type = Streaik.Tools.McpContextBlock.StreamType;
+                await FrameAsync(JsonSerializer.Serialize(new { type, location = context.Location, blocks = context.Blocks }, Streaik.Tools.McpContextBlock.Json), type);
+            }
+            else if (content is TextContent { Text.Length: > 0 } text)
             {
                 if (IsChat)
                 {
