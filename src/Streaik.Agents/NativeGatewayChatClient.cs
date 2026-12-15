@@ -24,6 +24,7 @@ internal sealed class NativeGatewayChatClient(NativeGatewayProtocol protocol, Ht
     public async Task<ChatResponse> GetResponseAsync(IEnumerable<ChatMessage> messages, ChatOptions? options = null,
         CancellationToken cancellationToken = default)
     {
+        ConfigureHostedNames(options);
         var resumed = await RestoreFormAsync(cancellationToken);
         var history = await BuildHistoryAsync(resumed ? [] : messages, options, cancellationToken);
         await using var run = OpenAsyncRun(history.Messages, options, cancellationToken);
@@ -61,6 +62,7 @@ internal sealed class NativeGatewayChatClient(NativeGatewayProtocol protocol, Ht
     public async IAsyncEnumerable<ChatResponseUpdate> GetStreamingResponseAsync(IEnumerable<ChatMessage> messages,
         ChatOptions? options = null, [EnumeratorCancellation] CancellationToken cancellationToken = default)
     {
+        ConfigureHostedNames(options);
         var resumed = await RestoreFormAsync(cancellationToken);
         var history = await BuildHistoryAsync(resumed ? [] : messages, options, cancellationToken);
         await using var run = OpenAsyncRun(history.Messages, options, cancellationToken);
@@ -200,6 +202,9 @@ internal sealed class NativeGatewayChatClient(NativeGatewayProtocol protocol, Ht
 
     private async Task<JsonElement[]> CaptureAsync(NativeRequest input, CancellationToken ct)
         => [.. formHistory, .. await protocol.CaptureHistoryAsync(input, ct)];
+
+    private void ConfigureHostedNames(ChatOptions? options) => hosted?.ConfigureMcpNames(
+        (options ?? defaults)?.Tools?.OfType<AIFunctionDeclaration>().Select(tool => tool.Name) ?? []);
 
     private NativeRequest BuildRequest(List<ChatMessage> history, ChatOptions? options, bool stream, bool continuing)
     {

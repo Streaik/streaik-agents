@@ -49,7 +49,7 @@ public sealed class AgentMcpFormTests
                     Assert.Contains("\"form\"", call.Body.GetProperty("tools").GetRawText());
                     return await GatewayPauseAsync(upstream, parts, stream);
                 }
-                var name = HostedToolTurn.McpFunctionName("", "inventory", "lookup");
+                var name = "lookup";
                 Assert.Contains(name, call.Body.GetProperty("tools").GetRawText());
                 return upstream == McpFormWire.Protocol.Responses
                     ? GatewayFixture.Complete(call, [new { type = "function_call", call_id = "lookup_call", name, arguments = "{}" }])

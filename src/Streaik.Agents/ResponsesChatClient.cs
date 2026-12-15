@@ -26,6 +26,7 @@ internal sealed class ResponsesChatClient(HttpClient gateway, AgentModel model, 
     public async Task<ChatResponse> GetResponseAsync(IEnumerable<ChatMessage> messages, ChatOptions? options = null,
         CancellationToken cancellationToken = default)
     {
+        ConfigureHostedNames(options);
         var resume = forms is null ? null : await forms.ResumeAsync(hosted, cancellationToken);
         var continuation = resume is null ? await BuildInputAsync(messages, cancellationToken) : RestoreForm(resume);
         var input = continuation.Items;
@@ -74,6 +75,7 @@ internal sealed class ResponsesChatClient(HttpClient gateway, AgentModel model, 
     public async IAsyncEnumerable<ChatResponseUpdate> GetStreamingResponseAsync(IEnumerable<ChatMessage> messages,
         ChatOptions? options = null, [EnumeratorCancellation] CancellationToken cancellationToken = default)
     {
+        ConfigureHostedNames(options);
         var resume = forms is null ? null : await forms.ResumeAsync(hosted, cancellationToken);
         var continuation = resume is null ? await BuildInputAsync(messages, cancellationToken) : RestoreForm(resume);
         var input = continuation.Items;
@@ -517,6 +519,11 @@ internal sealed class ResponsesChatClient(HttpClient gateway, AgentModel model, 
         followUp.ToolMode = ChatToolMode.Auto;
         return followUp;
     }
+
+    private void ConfigureHostedNames(ChatOptions? options) => hosted?.ConfigureMcpNames(
+        (options?.Tools?.OfType<AIFunctionDeclaration>().Select(tool => tool.Name) ?? [])
+        .Concat((nativeTools ?? []).Select(tool => tool.Extra?.GetValueOrDefault("name"))
+            .Where(name => name is { ValueKind: JsonValueKind.String }).Select(name => name!.Value.GetString()!)));
 
     private ResponseRequest CreateRequest(IEnumerable<ResponseInputItem> input, ChatOptions? options, bool stream, Continuation continuation)
     {

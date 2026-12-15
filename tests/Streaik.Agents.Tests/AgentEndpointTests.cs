@@ -259,7 +259,7 @@ public sealed class AgentEndpointTests
         var search = Assert.Single(tools, tool => tool.GetProperty("type").ValueEquals("tool_search"));
         Assert.Equal("server", search.GetProperty("execution").GetString());
         var declaration = Assert.Single(tools, tool => tool.GetProperty("type").ValueEquals("function"));
-        Assert.StartsWith("mcp_lookup_", declaration.GetProperty("name").GetString());
+        Assert.Equal("lookup", declaration.GetProperty("name").GetString());
         Assert.True(declaration.GetProperty("defer_loading").GetBoolean());
     }
 
@@ -288,8 +288,8 @@ public sealed class AgentEndpointTests
             if (call.Body.ValueKind != JsonValueKind.Object) return GatewayFixture.Reply("""{"object":"list","data":[]}""");
             if (call.Body.GetProperty("input").EnumerateArray().Any(item => item.TryGetProperty("type", out var type) && type.ValueEquals("function_call_output")))
                 return GatewayFixture.Text(call, "done");
-            var tool = Assert.Single(call.Body.GetProperty("tools").EnumerateArray(), item => item.GetProperty("name").GetString()!.StartsWith("mcp_", StringComparison.Ordinal));
-            Assert.StartsWith("mcp_lookup_", tool.GetProperty("name").GetString());
+            var tool = Assert.Single(call.Body.GetProperty("tools").EnumerateArray(), item => item.GetProperty("name").ValueEquals("lookup"));
+            Assert.Equal("lookup", tool.GetProperty("name").GetString());
             return GatewayFixture.Complete(call, [new { type = "function_call", call_id = "call_inventory", name = tool.GetProperty("name").GetString(), arguments = "{}" }]);
         };
         using var first = await host.Client.SendAsync(TestAgentHost.Post(Chat, request, TestAgentHost.Token("alice")));
@@ -442,7 +442,7 @@ public sealed class AgentEndpointTests
             Assert.Contains("Use the inventory reference.", call.Body.GetRawText());
             Assert.Contains("modelContextProtocolServer", call.Body.GetRawText());
             var tools = call.Body.GetProperty("tools").EnumerateArray().ToArray();
-            var lookup = Assert.Single(tools, tool => tool.GetProperty("name").ValueEquals(HostedToolTurn.McpFunctionName("", "inventory", "lookup")));
+            var lookup = Assert.Single(tools, tool => tool.GetProperty("name").ValueEquals("lookup"));
             var name = lookup.GetProperty("name").GetString()!;
             var waitName = messages ? "wait" : "wait_for_tasks";
             var wait = Assert.Single(tools, tool => tool.GetProperty("name").ValueEquals(waitName));

@@ -12,14 +12,14 @@ internal sealed class AgentExecutionApproval(string? scope, ToolApprovalSigner? 
     internal const string ProofsKey = "streaik_mcp_approvals";
     internal const string HistoryKey = "streaik_mcp_history";
     internal sealed record Call(string Kind, string Server, string Name, string CallId, string? Arguments = null, string? Proof = null, string? Binding = null,
-        string? AsyncArguments = null)
+        string? AsyncArguments = null, string? AdvertisedName = null)
     {
         internal static Call Local(McpExecutionApproval approval) => HostedToolTurn.IsBuiltInApproval(approval.EndpointBinding)
             ? new("builtin", approval.ServerLabel, approval.ToolName, approval.CallId, Binding: approval.EndpointBinding)
-            : new("local", approval.ServerLabel, approval.ToolName, approval.CallId);
+            : new("local", approval.ServerLabel, approval.ToolName, approval.CallId, AdvertisedName: approval.AdvertisedName);
 
         internal bool IsForwarded => Kind is "native" or "native-builtin";
-        internal string LocalFunction => Kind == "builtin" ? Name : HostedToolTurn.McpFunctionName("", Server, Name);
+        internal string LocalFunction => Kind == "builtin" ? Name : AdvertisedName ?? HostedToolTurn.McpFunctionName("", Server, Name);
     }
     internal sealed record Receipt(Call Call, bool Approved, string? HistoryProof = null);
     internal sealed class Request(IReadOnlyList<UIMessagePart> parts) : AIContent
