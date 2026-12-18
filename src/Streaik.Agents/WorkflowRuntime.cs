@@ -17,7 +17,7 @@ public sealed partial class AgentRuntime
             .ToDictionary(choice => choice.Id, choice => choice.Agent, StringComparer.Ordinal);
         using var request = new HttpRequestMessage(HttpMethod.Post, "api/decisions")
         {
-            Content = JsonContent.Create(new DecisionRequest
+            Content = JsonContent.Create(new Streaik.Vercel.Models.DecisionRequest
             {
                 Model = router.Model!.Id!,
                 State = new DecisionInput(JsonSerializer.SerializeToElement(new
@@ -43,7 +43,7 @@ public sealed partial class AgentRuntime
             foreach (var (name, value) in headers) request.Headers.TryAddWithoutValidation(name, value);
         using var response = await gateway.SendAsync(request, ct);
         response.EnsureSuccessStatusCode();
-        var result = await response.Content.ReadFromJsonAsync<DecisionResponse>(ct);
+        var result = await response.Content.ReadFromJsonAsync<Streaik.Vercel.Models.DecisionResponse>(ct);
         Agent? selected = null;
         if (result?.Answers is { Count: 1 } answers && answers.TryGetValue("agent", out var answer)
             && answer is DecisionChoiceAnswer { Choice: { } choice }) choices.TryGetValue(choice, out selected);

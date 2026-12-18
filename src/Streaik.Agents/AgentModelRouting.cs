@@ -194,7 +194,7 @@ public sealed partial class AgentRuntime
         {
             using var request = new HttpRequestMessage(HttpMethod.Post, "api/decisions")
             {
-                Content = JsonContent.Create(new DecisionRequest
+                Content = JsonContent.Create(new Streaik.Vercel.Models.DecisionRequest
                 {
                     Model = router.Id!,
                     State = new DecisionInput(JsonSerializer.SerializeToElement(new
@@ -223,7 +223,7 @@ public sealed partial class AgentRuntime
             AddHeaders(request, headers);
             using var response = await gateway.SendAsync(request, ct);
             response.EnsureSuccessStatusCode();
-            var decision = await response.Content.ReadFromJsonAsync<DecisionResponse>(ct);
+            var decision = await response.Content.ReadFromJsonAsync<Streaik.Vercel.Models.DecisionResponse>(ct);
             if (decision is not null) accounting?.ObserveDecision(decision);
             return decision?.Answers is { Count: 1 } answers && answers.TryGetValue("model", out var answer)
                 && answer is DecisionChoiceAnswer { Choice: { } choice } ? candidates.FirstOrDefault(model => model.Id == choice) : null;
