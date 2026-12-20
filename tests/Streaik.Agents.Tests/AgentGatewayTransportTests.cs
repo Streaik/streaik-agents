@@ -90,6 +90,8 @@ public sealed class AgentGatewayTransportTests
     [Theory]
     [InlineData(Completions, "mistral")]
     [InlineData(Messages, "anthropic")]
+    [InlineData(Completions, "ditfa")]
+    [InlineData(Messages, "ditfa")]
     public async Task Native_metadata_preserves_provider_json_but_not_runtime_controls(string transport, string provider)
     {
         await using var host = await TestAgentHost.StartAsync();
