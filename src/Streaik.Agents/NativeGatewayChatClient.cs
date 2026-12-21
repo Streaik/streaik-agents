@@ -160,8 +160,8 @@ internal sealed class NativeGatewayChatClient(NativeGatewayProtocol protocol, Ht
 
     private string? Sanitize(string? diagnostic)
     {
-        var credentials = target.Headers.Where(header => ResponseErrorDiagnostics.IsCredentialHeader(header.Key)).Select(header => header.Value)
-            .Concat(gateway.DefaultRequestHeaders.Where(header => ResponseErrorDiagnostics.IsCredentialHeader(header.Key)).SelectMany(header => header.Value))
+        var credentials = target.Headers.Where(header => AgentRuntime.IsTransportCredentialHeader(header.Key)).Select(header => header.Value)
+            .Concat(gateway.DefaultRequestHeaders.Where(header => AgentRuntime.IsTransportCredentialHeader(header.Key)).SelectMany(header => header.Value))
             .SelectMany(ResponseErrorDiagnostics.CredentialValues);
         return ResponseErrorDiagnostics.Sanitize(diagnostic, credentials);
     }

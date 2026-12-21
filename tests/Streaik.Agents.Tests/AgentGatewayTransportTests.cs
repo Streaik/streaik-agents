@@ -13,6 +13,39 @@ public sealed class AgentGatewayTransportTests
     private const string Key = "fixture-provider-secret";
 
     [Theory]
+    [InlineData("v1/responses")]
+    [InlineData(Completions)]
+    public async Task Header_auth_relays_only_the_selected_provider_settings(string transport)
+    {
+        await using var host = await TestAgentHost.StartAsync();
+        host.Gateway.Respond = call => transport == "v1/responses" ? GatewayFixture.Text(call, "Done") : GatewayFixture.Native(call, text: "Done");
+        var body = new
+        {
+            agent = new { name = "Regional", transport, model = new { id = "cloudflare/test" } },
+            messages = new[] { new { role = "user", content = "Hello" } }
+        };
+        using (var missing = TestAgentHost.Post("/" + Completions, body, Key))
+        using (var rejected = await host.Client.SendAsync(missing))
+        {
+            Assert.False(rejected.IsSuccessStatusCode);
+            Assert.Contains("X-cloudflare-AccountId", await rejected.Content.ReadAsStringAsync(), StringComparison.OrdinalIgnoreCase);
+        }
+        Assert.Empty(host.Gateway.Calls);
+
+        using var request = TestAgentHost.Post("/" + Completions, body, Key);
+        request.Headers.Add("x-cloudflare-accountid", "abcdef0123456789abcdef0123456789");
+        request.Headers.Add("X-BytePlus-Key", "other-key");
+        request.Headers.Add("X-BytePlus-Region", "eu-west");
+        using var response = await host.Client.SendAsync(request);
+        Assert.True(response.IsSuccessStatusCode, await response.Content.ReadAsStringAsync());
+        var sent = Assert.Single(host.Gateway.Calls);
+        Assert.Equal(Key, sent.Headers["x-cloudflare-key"]);
+        Assert.Equal("abcdef0123456789abcdef0123456789", sent.Headers["x-cloudflare-accountid"]);
+        Assert.DoesNotContain(sent.Headers.Keys, name => name.StartsWith("X-BytePlus-", StringComparison.OrdinalIgnoreCase));
+        Assert.DoesNotContain("abcdef0123456789abcdef0123456789", sent.Body.GetRawText());
+    }
+
+    [Theory]
     [InlineData("v1/responses", "client")]
     [InlineData(Messages, "client")]
     [InlineData(Completions, "client")]

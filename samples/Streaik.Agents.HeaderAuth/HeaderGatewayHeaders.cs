@@ -1,5 +1,6 @@
 using System.Net.Http.Headers;
 using Streaik.Agents.AspNetCore;
+using Streaik.Catalog;
 
 namespace Streaik.Agents.HeaderAuth;
 
@@ -13,6 +14,12 @@ internal sealed class HeaderGatewayHeaders : IAgentGatewayHeaders
             if (name.StartsWith("x-", StringComparison.OrdinalIgnoreCase) && name.EndsWith("-key", StringComparison.OrdinalIgnoreCase)
                 && values.Count == 1 && values[0]?.Trim() is { Length: > 0 } key && !key.Any(c => char.IsWhiteSpace(c) || char.IsControl(c) || c == ','))
                 headers.TryAdd(name, key);
+        foreach (var key in headers.Keys.ToArray())
+        {
+            var settings = ReadSettings(context, key[2..^4].ToLowerInvariant(), out var missing);
+            if (missing is not null) { headers.Remove(key); continue; }
+            foreach (var (name, value) in settings) headers.TryAdd(name, value);
+        }
         return ValueTask.FromResult<IReadOnlyDictionary<string, string>?>(headers);
     }
 
@@ -23,7 +30,8 @@ internal sealed class HeaderGatewayHeaders : IAgentGatewayHeaders
         bool singleProvider, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        var name = $"x-{AgentRuntime.GetProvider(agent)}-key";
+        var provider = AgentRuntime.GetProvider(agent);
+        var name = $"x-{provider}-key";
         var requestHeaders = context.Request.Headers;
         string? key = null;
         if (requestHeaders.TryGetValue(name, out var values))
@@ -42,6 +50,23 @@ internal sealed class HeaderGatewayHeaders : IAgentGatewayHeaders
 
         // Normalize both input forms into the selected provider's gateway credential.
         // No other caller headers or authentication reach the gateway.
-        return ValueTask.FromResult<IReadOnlyDictionary<string, string>>(new Dictionary<string, string> { [name] = key });
+        var headers = ReadSettings(context, provider, out var missing);
+        if (missing is not null) throw new AgentGatewayAuthenticationException($"Provide one non-empty '{missing}' header for HeaderAuth.");
+        headers.Add(name, key);
+        return ValueTask.FromResult<IReadOnlyDictionary<string, string>>(headers);
+    }
+
+    private static Dictionary<string, string> ReadSettings(HttpContext context, string provider, out string? missing)
+    {
+        var result = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        missing = null;
+        foreach (var name in ProviderCatalog.RequiredHeaders(provider))
+        {
+            var values = context.Request.Headers[name];
+            if (values.Count != 1 || values[0]?.Trim() is not { Length: > 0 and <= 256 } value
+                || value.Any(c => c is < ' ' or > '~' or ',')) { missing = name; break; }
+            result[name] = value;
+        }
+        return result;
     }
 }

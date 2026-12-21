@@ -11,6 +11,7 @@
     <PackageReference Include="Microsoft.Agents.AI" Version="1.29.0" />
     <PackageReference Include="Microsoft.Agents.AI.Workflows" Version="1.29.0" />
     <ProjectReference Include="../../../streaik-chat-completions/src/Streaik.ChatCompletions/Streaik.ChatCompletions.csproj" />
+    <ProjectReference Include="../../../streaik-catalog/src/Streaik.Catalog/Streaik.Catalog.csproj" />
     <ProjectReference Include="../../../streaik-messages/src/Streaik.Messages/Streaik.Messages.csproj" />
     <ProjectReference Include="../../../streaik-tools/src/Streaik.Tools/Streaik.Tools.csproj" />
     <ProjectReference Include="../../../streaik-responses/src/Streaik.Responses/Streaik.Responses.csproj" />

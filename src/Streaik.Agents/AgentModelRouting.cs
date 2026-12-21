@@ -1,5 +1,6 @@
 using System.Text.Json;
 using Microsoft.Extensions.AI;
+using Streaik.Catalog;
 using Streaik.Tools;
 using Streaik.Vercel.Models;
 
@@ -133,10 +134,12 @@ public sealed partial class AgentRuntime
             if (!searchHeaders.ContainsKey(provider) && await headersFor(agent, model, true) is { } credentials)
                 searchHeaders[provider] = ModelHeaders(agent, model, credentials);
         }
-        // Only pass a named key understood by the gateway for its own hosted selectors. Never reuse an inbound bearer across providers.
+        // Only pass named credentials understood by the gateway for its hosted selectors. Never reuse a bearer across providers.
         foreach (var provider in SearchModels(tools.Server).Select(id => id[..id.IndexOf('/')]).Distinct(StringComparer.Ordinal))
             if (provider != GetProvider(answer) && searchHeaders.TryGetValue(provider, out var credential)
-                && credential.TryGetValue($"x-{provider}-key", out var value)) inferenceHeaders[$"x-{provider}-key"] = value;
+                && credential.ContainsKey($"x-{provider}-key"))
+                foreach (var (name, value) in credential.Where(pair => IsProviderCredential(pair.Key) && IsForProvider(pair.Key, provider)))
+                    inferenceHeaders[name] = value;
         var skillHeaders = new Dictionary<string, IReadOnlyDictionary<string, string>>(StringComparer.Ordinal) { [GetProvider(answer)] = headers };
         if (hostedAccess?.ResolveSkill is null)
             foreach (var provider in SkillProviders(agent).Distinct(StringComparer.Ordinal))
@@ -148,10 +151,10 @@ public sealed partial class AgentRuntime
         {
             foreach (var (name, value) in headers) catalogHeaders.TryAdd(name, value);
             if (skillCatalogHeaders is not null && await skillCatalogHeaders() is { } catalogCredentials)
-                foreach (var (name, value) in catalogCredentials.Where(pair => IsProviderKey(pair.Key)))
+                foreach (var (name, value) in catalogCredentials.Where(pair => IsProviderCredential(pair.Key)))
                     catalogHeaders.TryAdd(name, value);
             if (serverDiscovery)
-                foreach (var (name, value) in catalogHeaders.Where(pair => IsProviderKey(pair.Key))) inferenceHeaders.TryAdd(name, value);
+                foreach (var (name, value) in catalogHeaders.Where(pair => IsProviderCredential(pair.Key))) inferenceHeaders.TryAdd(name, value);
         }
         return new AgentRunTarget(agent, answer, inferenceHeaders, tools, (reference, cancellationToken) =>
         {
@@ -268,11 +271,17 @@ public sealed partial class AgentRuntime
 
     private static bool IsProviderKey(string name) => name.StartsWith("x-", StringComparison.OrdinalIgnoreCase) && name.EndsWith("-key", StringComparison.OrdinalIgnoreCase);
 
-    private static bool IsForProvider(string name, string provider) => !IsProviderKey(name) || name.Equals($"x-{provider}-key", StringComparison.OrdinalIgnoreCase);
+    internal static bool IsProviderCredential(string name) => IsProviderKey(name) || ProviderCatalog.HeaderProvider(name) is not null;
+
+    internal static bool IsTransportCredentialHeader(string name) => Streaik.Responses.ResponseErrorDiagnostics.IsCredentialHeader(name)
+        || ProviderCatalog.HeaderProvider(name) is not null;
+
+    private static bool IsForProvider(string name, string provider) => ProviderCatalog.HeaderProvider(name) is { } owner
+        ? owner == provider : !IsProviderKey(name) || name.Equals($"x-{provider}-key", StringComparison.OrdinalIgnoreCase);
 
     private Dictionary<string, string> ScopeHeaders(IReadOnlyDictionary<string, string> headers, HashSet<string> providers)
     {
-        bool Allowed(string name) => !IsProviderKey(name) || providers.Any(provider => IsForProvider(name, provider));
+        bool Allowed(string name) => !IsProviderCredential(name) || providers.Any(provider => IsForProvider(name, provider));
         var scoped = headers.Where(pair => Allowed(pair.Key)).ToDictionary(pair => pair.Key, pair => pair.Value, StringComparer.OrdinalIgnoreCase);
         foreach (var header in gateway.DefaultRequestHeaders)
             if (!Allowed(header.Key)) scoped.TryAdd(header.Key, string.Empty); // Suppress unrelated HttpClient defaults.

@@ -6,6 +6,7 @@ using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Http.Features;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.Routing;
+using Streaik.Catalog;
 
 namespace Streaik.Agents.AspNetCore;
 
@@ -115,7 +116,8 @@ public static class AgentModelEndpoints
     private static bool IsCredentialHeader(string name)
     {
         var key = name.ToLowerInvariant().Replace('_', '-');
-        return key is "authorization" or "proxy-authorization" or "cookie" or "set-cookie" or "apikey" or "api-key"
+        return ProviderCatalog.HeaderProvider(name) is not null
+            || key is "authorization" or "proxy-authorization" or "cookie" or "set-cookie" or "apikey" or "api-key"
             || key.EndsWith("-key", StringComparison.Ordinal) || key.Contains("token", StringComparison.Ordinal)
             || key.Contains("secret", StringComparison.Ordinal) || key.Contains("password", StringComparison.Ordinal);
     }

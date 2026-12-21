@@ -744,8 +744,8 @@ internal sealed class ResponsesChatClient(HttpClient gateway, AgentModel model, 
 
     private AgentUpstreamStreamException UpstreamFailure(string? diagnostic)
     {
-        var credentials = (headers ?? AgentRuntime.EmptyHeaders).Where(header => ResponseErrorDiagnostics.IsCredentialHeader(header.Key))
-            .Select(header => header.Value).Concat(gateway.DefaultRequestHeaders.Where(header => ResponseErrorDiagnostics.IsCredentialHeader(header.Key))
+        var credentials = (headers ?? AgentRuntime.EmptyHeaders).Where(header => AgentRuntime.IsTransportCredentialHeader(header.Key))
+            .Select(header => header.Value).Concat(gateway.DefaultRequestHeaders.Where(header => AgentRuntime.IsTransportCredentialHeader(header.Key))
                 .SelectMany(header => header.Value)).SelectMany(ResponseErrorDiagnostics.CredentialValues);
         return new AgentUpstreamStreamException(ResponseErrorDiagnostics.Sanitize(diagnostic, credentials));
     }
