@@ -5,7 +5,7 @@
   "owned_by": "Provider",
   "transport": "/v1/chat/completions",
   "model": {
-    "id": "mistral/mistral-medium-3-5",
+    "id": "mistral/mistral-large-4-0",
     "providerMetadata": {
       "tools": [
         {

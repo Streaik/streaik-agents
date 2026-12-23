@@ -52,7 +52,33 @@
       }
     },
     {
-      "id": "google/gemini-4-argon",
+      "id": "google/gemini-4-neon",
+      "providerMetadata": {
+        "response_modalities": [
+          "text"
+        ],
+        "generation_config": {
+          "thinking_level": "medium",
+          "thinking_summaries": "auto"
+        },
+        "tools": [
+          {
+            "type": "url_context"
+          },
+          {
+            "type": "google_search",
+            "search_types": [
+              "web_search"
+            ]
+          },
+          {
+            "type": "code_execution"
+          }
+        ]
+      }
+    },
+    {
+      "id": "google/gemini-helium",
       "providerMetadata": {
         "response_modalities": [
           "text"

@@ -54,6 +54,10 @@
                 "reasoning": {
                     "effort": "medium"
                 },
+                "prompt_cache_options": {
+                    "mode": "implicit",
+                    "ttl": "30m"
+                },
                 "parallel_tool_calls": true
             }
         },
@@ -97,6 +101,10 @@
                     "file_search_call.results"
                 ],
                 "service_tier": "auto",
+                "prompt_cache_options": {
+                    "mode": "implicit",
+                    "ttl": "30m"
+                },
                 "reasoning": {
                     "effort": "medium"
                 },
@@ -195,7 +203,7 @@
         }
     ],
     "transcription": {
-        "id": "openai/gpt-transcribe"
+        "id": "openai/gpt-live-transcribe"
     },
     "speech": {
         "model": {
