@@ -200,7 +200,7 @@ public sealed partial class AgentRuntime
                 Content = JsonContent.Create(new Streaik.Vercel.Models.DecisionRequest
                 {
                     Model = router.Id!,
-                    State = new DecisionInput(JsonSerializer.SerializeToElement(new
+                    State = [new DecisionJsonPart(JsonSerializer.SerializeToElement(new
                     {
                         agent = new { name = agent.Name, description = agent.Description, instructions = agent.Instructions },
                         conversation = messages.Select(message => new
@@ -208,7 +208,7 @@ public sealed partial class AgentRuntime
                             role = message.Role.Value,
                             parts = message.Contents.OfType<TextContent>().Select(text => new { type = "text", text = text.Text })
                         })
-                    })),
+                    }))],
                     Questions = new()
                     {
                         ["model"] = new DecisionChoiceQuestion

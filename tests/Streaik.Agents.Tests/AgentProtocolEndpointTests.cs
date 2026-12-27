@@ -187,6 +187,9 @@ public sealed class AgentProtocolEndpointTests
         Assert.Contains("Decision winner completed", await completed.Content.ReadAsStringAsync());
         var router = Assert.Single(host.Gateway.Calls, call => call.Endpoint.AbsolutePath.EndsWith("/api/decisions", StringComparison.Ordinal));
         Assert.Equal("Decisions router", router.Headers["X-Streaik-Client-Name"]);
+        var state = Assert.Single(router.Body.GetProperty("state").EnumerateArray());
+        Assert.Equal("json", state.GetProperty("type").GetString());
+        Assert.NotEmpty(state.GetProperty("value").GetProperty("conversation").EnumerateArray());
         Assert.All(host.Gateway.Calls.Where(call => call.Endpoint.AbsolutePath.EndsWith("/v1/responses", StringComparison.Ordinal)),
             call =>
             {
