@@ -46,7 +46,7 @@ public sealed class SharePointRuntimeMcpTests
         var reply = await Result(call);
         Assert.Contains("Hello there", reply.GetProperty("structuredContent").GetRawText());
         Assert.Equal(2, graph.Calls);
-        var gateway = Assert.Single(host.Gateway.Calls.Where(item => item.Endpoint.AbsolutePath.EndsWith("/responses")));
+        var gateway = Assert.Single(host.Gateway.Calls, item => item.Endpoint.AbsolutePath.EndsWith("/responses"));
         Assert.Equal("Bearer downstream-caller", gateway.Headers["Authorization"]);
         Assert.Contains("Say hello", gateway.Body.GetRawText());
     }
@@ -68,7 +68,7 @@ public sealed class SharePointRuntimeMcpTests
         Assert.True(reply.TryGetProperty("structuredContent", out var output), reply.GetRawText());
         Assert.NotEmpty(output.GetProperty("events").EnumerateArray());
         Assert.Equal(4, graph.Calls);
-        var gateway = Assert.Single(host.Gateway.Calls.Where(item => item.Endpoint.AbsolutePath.EndsWith("/responses")));
+        var gateway = Assert.Single(host.Gateway.Calls, item => item.Endpoint.AbsolutePath.EndsWith("/responses"));
         Assert.Contains("Say hello from YAML", gateway.Body.GetRawText());
     }
 

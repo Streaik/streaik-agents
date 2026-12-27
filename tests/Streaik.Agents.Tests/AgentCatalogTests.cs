@@ -20,10 +20,10 @@ public sealed class AgentCatalogTests
         var definitions = await new JsonAgentSource().GetAgentsAsync();
         Assert.Equal(new (string?, string?)[]
         {
-            ("AnthropicAgent", "anthropic/claude-sonnet-5-5"),
+            ("AnthropicAgent", "anthropic/claude-sonnet-5-6"),
             ("CerebrasAgent", "cerebras/gpt-oss-120b"),
             ("GoogleAgent", "google/gemini-omni-1.2-flash"),
-            ("MistralAgent", "mistral/mistral-medium-3-5"),
+            ("MistralAgent", "mistral/mistral-large-4-0"),
             ("OpenAIAgent", ExpectedOpenAIDefaultModel),
             ("SpaceXSIAgent", "spacexsi/grok-4.7")
         }, definitions.Select(agent => (agent.Name, agent.Models?.FirstOrDefault()?.Id ?? agent.Model?.Id)));

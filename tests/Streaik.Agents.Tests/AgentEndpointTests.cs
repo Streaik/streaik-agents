@@ -657,7 +657,7 @@ public sealed class AgentEndpointTests
             Assert.All(upstream, upstreamCall =>
             {
                 var body = upstreamCall.Body;
-                Assert.Equal("mistral/mistral-medium-3-5", body.GetProperty("model").GetString());
+                Assert.Equal("mistral/mistral-large-4-0", body.GetProperty("model").GetString());
                 Assert.Equal("high", body.GetProperty("reasoning_effort").GetString());
                 var tools = body.GetProperty("tools").EnumerateArray().ToArray();
                 Assert.Equal(2, tools.Length);
