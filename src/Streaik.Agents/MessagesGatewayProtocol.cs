@@ -56,6 +56,8 @@ internal sealed class MessagesGatewayProtocol(bool anthropic, JsonElement? respo
             Append(role, replay?.Blocks ?? message.Contents.Select(part => part switch
             {
                 TextContent text when text.Text.Length > 0 => Text(text.Text),
+                DataContent file when role == "user" => new MessageContentBlock { Type = "document", Title = file.Name,
+                    Source = new() { Type = "base64", MediaType = file.MediaType, Data = Convert.ToBase64String(file.Data.Span) } },
                 FunctionCallContent call => new MessageContentBlock { Type = "tool_use", Id = call.CallId, Name = call.Name,
                     Input = JsonSerializer.SerializeToElement(call.Arguments ?? new Dictionary<string, object?>()) },
                 _ => null

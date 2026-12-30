@@ -33,6 +33,16 @@ internal sealed class ChatCompletionsGatewayProtocol(JsonElement? responseFormat
         foreach (var message in input.History)
         {
             var role = Role(message);
+            if (role == "user" && message.Contents.Any(part => part is DataContent))
+            {
+                messages.Add(new() { Role = role, Content = new(message.Contents.Select(part => part switch
+                {
+                    TextContent t => (ChatMessageContentPart)new ChatMessageTextPart { Text = t.Text },
+                    DataContent file => new ChatMessageFilePart { File = new() { Filename = file.Name, FileData = file.Uri } },
+                    _ => null
+                }).OfType<ChatMessageContentPart>()) });
+                continue;
+            }
             var text = string.Concat(message.Contents.OfType<TextContent>().Select(part => part.Text));
             if (role == "tool")
             {

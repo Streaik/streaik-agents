@@ -66,6 +66,8 @@ internal sealed record AgentHostedTools(HostedToolDefinition[] Client, HostedToo
             throw new AgentRequestException("Configure Skill Discovery once for direct calls, at either client or server execution.", "invalid_agent_tool");
         if (client.Concat(server).OfType<WaitToolDefinition>().Count() > 1)
             throw new AgentRequestException("Configure Wait at only one execution location.", "invalid_agent_tool");
+        if (client.Concat(server).OfType<ExtractionDefinition>().Skip(1).Any())
+            throw new AgentRequestException("Configure Extraction at only one execution location.", "invalid_agent_tool");
         if (client.Concat(server).OfType<ResourceReadDefinition>().Skip(1).Any())
             throw new AgentRequestException("Configure Read resources at only one execution location.", "invalid_agent_tool");
         if (NeedsWait(client) || NeedsWait(server))
@@ -89,8 +91,9 @@ public sealed partial class AgentRuntime
         .OfType<SkillReference>().Select(reference => SkillRoute(reference).Provider);
 
     internal static IEnumerable<string> SearchModels(IEnumerable<HostedToolDefinition> tools) => ResourceReadDefinition.ExecutableTools(tools)
+        .Concat(tools.OfType<ExtractionDefinition>())
         .Select(tool => tool switch { ToolSearchDefinition search => search.Model, ResourceSearchDefinition search => search.Model,
-            SkillDiscoveryDefinition discovery => discovery.Model, _ => null })
+            SkillDiscoveryDefinition discovery => discovery.Model, ExtractionDefinition extraction => extraction.Model, _ => null })
         .OfType<string>().Distinct(StringComparer.Ordinal);
 
     // The agent executes only direct tools locally. A delegated selector may also run in a gateway program.
@@ -151,8 +154,9 @@ public sealed partial class AgentRuntime
                 ((Agent.DefaultTransport, "openai") or (MessagesGatewayProtocol.Path, "anthropic"))
             || target.Model.Id is "anthropic/agent" || target.Model.Id?.StartsWith("anthropic/agent/", StringComparison.Ordinal) == true))
             throw NativeGatewayProtocol.Unsupported("Wait requires native OpenAI Responses or Anthropic Messages.");
-        if (target.Tools.Client.Length == 0) return null;
-        try { return await HostedToolFailure.RunAsync(() => HostedToolTurn.CreateAsync(target.Tools.Client, ToolCaller.Direct, new(hostedAccess?.AuthorizeMcp,
+        var callable = target.Tools.Client.Where(tool => tool is not ExtractionDefinition).ToArray();
+        if (callable.Length == 0) return null;
+        try { return await HostedToolFailure.RunAsync(() => HostedToolTurn.CreateAsync(callable, ToolCaller.Direct, new(hostedAccess?.AuthorizeMcp,
             hostedAccess?.ResolveSkill ?? target.ResolveSkill, hostedAccess?.CreateMcpHandler,
             hostedAccess?.ListSkills ?? (token => ListCatalogSkillsAsync(target.SkillCatalogHeaders, token)),
             hostedAccess?.ResolveDiscoveredSkill ?? (hostedAccess?.ListSkills is null ? null : hostedAccess.ResolveSkill) ??

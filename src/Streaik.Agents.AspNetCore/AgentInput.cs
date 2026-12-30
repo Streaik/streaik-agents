@@ -143,7 +143,7 @@ internal sealed record AgentInput(IReadOnlyList<Agent> Agents, AgentWorkflow Wor
     private static List<ChatMessage> ValidateMessages(IEnumerable<ChatMessage>? messages)
     {
         var history = messages?.Where(message => message.Contents.Count > 0).ToList() ?? [];
-        if (!history.Any(message => message.Role == ChatRole.User && !string.IsNullOrWhiteSpace(message.Text)))
+        if (!history.Any(HasUserInput))
             throw new AgentRequestException("Provide at least one user text message.");
         return history;
     }
@@ -185,6 +185,7 @@ internal sealed record AgentInput(IReadOnlyList<Agent> Agents, AgentWorkflow Wor
                 content = [];
             }
             else if (part is TextUIPart { Text: { } text }) content.Add(new TextContent(text));
+            else if (part is FileUIPart file && role == ChatRole.User) content.Add(Attachment(file.Url, file.Filename));
             else if (part is ToolInvocationPart decision && AgentExecutionApproval.IsContinuation(decision) && mcp?.Execution is not null)
             {
                 if (active || Streaik.Vercel.Security.HostedToolContinuation.IsResult(decision)) content.Add(new AgentExecutionApproval.Decision(decision, message.Role));
@@ -196,6 +197,20 @@ internal sealed record AgentInput(IReadOnlyList<Agent> Agents, AgentWorkflow Wor
         }
         content.AddRange(browserResults);
         if (content.Count > 0) yield return new ChatMessage(role, content);
+    }
+
+    internal static bool HasUserInput(ChatMessage message) => message.Role == ChatRole.User &&
+        (!string.IsNullOrWhiteSpace(message.Text) || message.Contents.OfType<DataContent>().Any());
+
+    internal static DataContent Attachment(string? data, string? name, string? rawType = null)
+    {
+        try
+        {
+            var file = AttachmentExtraction.Inline(data, rawType, name, raw: rawType is not null);
+            return new DataContent(Convert.FromBase64String(((DecisionFileBytes)file.Data).Data), file.MediaType) { Name = name };
+        }
+        catch (Exception error) when (error is JsonException or FormatException or ArgumentException)
+        { throw new AgentRequestException("Extraction requires valid inline attachments."); }
     }
 
     private static List<ChatMessage> MapResponseInput(ResponseInput? input, HashSet<string>? tools)
@@ -236,6 +251,9 @@ internal sealed record AgentInput(IReadOnlyList<Agent> Agents, AgentWorkflow Wor
             List<AIContent> parts = content.Text is { } plain ? [new TextContent(plain)] : (content.Parts ?? []).Select<ResponseContentPart, AIContent>(part => part switch
             {
                 InputTextPart { Text: { } value } => new TextContent(value),
+                InputFilePart file when role == ChatRole.User => Attachment(file.FileData, file.Filename, "application/octet-stream"),
+                InputImagePart image when role == ChatRole.User => Attachment(image.ImageUrl, null),
+                InputAudioPart audio when role == ChatRole.User => Attachment(audio.AudioUrl, null),
                 OutputTextPart { Text: { } value } when role == ChatRole.Assistant => new TextContent(value),
                 _ => throw new AgentRequestException("Only text Responses content parts are supported.")
             }).ToList();

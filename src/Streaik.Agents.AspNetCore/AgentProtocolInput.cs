@@ -35,7 +35,7 @@ internal static class AgentProtocolInput
                 "n", "store", "tools", "tool_choice", "parallel_tool_calls" }
             : ["model", "messages", "system", "stream", "max_tokens", "temperature", "top_p", "tools", "tool_choice"], allowRouting: true);
         var request = Decode(body, chat);
-        if (!request.History.Any(message => message.Role == ChatRole.User && !string.IsNullOrWhiteSpace(message.Text)))
+        if (!request.History.Any(AgentInput.HasUserInput))
             throw new AgentRequestException("Provide at least one user text message.");
         Dictionary<string, JsonElement> extensions = request.AdditionalProperties is null ? new(StringComparer.OrdinalIgnoreCase)
             : new Dictionary<string, JsonElement>(request.AdditionalProperties, StringComparer.OrdinalIgnoreCase);
@@ -118,7 +118,14 @@ internal static class AgentProtocolInput
             };
             if (resume && role != ChatRole.Tool) throw new AgentRequestException("Resume a workflow with tool-result messages only.");
             List<AIContent> parts = message.Content.Text is { } text ? [new TextContent(text)] : (message.Content.Parts ?? []).Select<ChatMessageContentPart, AIContent>(part =>
-                part is ChatMessageTextPart { Text: { } value } ? new TextContent(value) : throw new AgentRequestException("Only text content parts are supported.")).ToList();
+                part switch
+                {
+                    ChatMessageTextPart { Text: { } value } => new TextContent(value),
+                    ChatMessageFilePart file when role == ChatRole.User => AgentInput.Attachment(file.File?.FileData, file.File?.Filename, "application/octet-stream"),
+                    ChatMessageImagePart image when role == ChatRole.User => AgentInput.Attachment(image.ImageUrl?.Url, null),
+                    ChatMessageInputAudioPart audio when role == ChatRole.User => AgentInput.Attachment(audio.InputAudio?.Data, null, $"audio/{audio.InputAudio?.Format}"),
+                    _ => throw new AgentRequestException("Unsupported content part.")
+                }).ToList();
             if (role == ChatRole.Tool)
             {
                 if (parts.Count == 0 || message.ToolCalls?.Any() == true) throw new AgentRequestException("A tool message requires text content and a tool call ID.");
@@ -179,6 +186,10 @@ internal static class AgentProtocolInput
                     case { Type: "text", Text: { } value }:
                         if (!assistant) history.RequireResults();
                         parts.Add(new TextContent(value));
+                        break;
+                    case { Type: "document" or "image", Source: { Type: "base64" } source } when !assistant:
+                        history.RequireResults();
+                        parts.Add(AgentInput.Attachment(source.Data, block.Title, source.MediaType ?? "application/octet-stream"));
                         break;
                     case { Type: "tool_use", Input: { } input } when assistant:
                         AddMessage(messages, ChatRole.Assistant, parts);

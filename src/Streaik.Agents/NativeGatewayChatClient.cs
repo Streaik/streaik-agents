@@ -239,7 +239,7 @@ internal sealed class NativeGatewayChatClient(NativeGatewayProtocol protocol, Ht
             }
             // A named ordinary function choice excludes gateway-owned tools for that model round.
             if (mode is not RequiredChatToolMode { RequiredFunctionName: not null })
-                gatewayTools.AddRange(target.Tools.Server.Select(NativeGatewayProtocol.GatewayTool));
+                gatewayTools.AddRange(target.Tools.Server.Where(tool => tool is not ExtractionDefinition).Select(NativeGatewayProtocol.GatewayTool));
             if (target.Tools.LocalWait is { } wait)
             {
                 waitSeconds = wait.MaxWaitSeconds ?? 600;
@@ -256,6 +256,7 @@ internal sealed class NativeGatewayChatClient(NativeGatewayProtocol protocol, Ht
             throw new AgentRequestException("Required tool choices must reference declared function tools.", "invalid_agent_tool");
         bool? parallel = tools.Count + gatewayTools.Count == 0 ? null
             : hosted is not null || gatewayTools.Count != 0 ? false : effective.AllowMultipleToolCalls;
+        gatewayTools.AddRange(target.Tools.Server.OfType<ExtractionDefinition>().Select(NativeGatewayProtocol.GatewayTool));
         return new(target.Model, history, instructions, effective, tools, gatewayTools, mode, parallel, stream, waitSeconds, formHistory.Length != 0);
     }
 
@@ -389,6 +390,7 @@ internal sealed class NativeGatewayChatClient(NativeGatewayProtocol protocol, Ht
                         break;
                     case FunctionCallContent call when hosted?.Owns(call.Name) == true:
                         throw new AgentRequestException("Caller tool history cannot represent an agent-hosted tool.", "invalid_agent_tool");
+                    case DataContent when message.Role == ChatRole.User && target.Tools.Server.OfType<ExtractionDefinition>().Any():
                     case TextContent or FunctionCallContent or FunctionResultContent or AgentExecutionApproval.Decision or HostedToolActivityContent or UsageContent:
                         break;
                     default:

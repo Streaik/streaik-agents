@@ -553,10 +553,10 @@ internal sealed class ResponsesChatClient(HttpClient gateway, AgentModel model, 
             declaration.Extra!["strict"] = JsonSerializer.SerializeToElement(true);
             (tools ??= []).Add(declaration);
         }
-        if (enableTools && gatewayTools is { Length: > 0 })
+        if (gatewayTools is { Length: > 0 } && (enableTools || gatewayTools.Any(tool => tool is ExtractionDefinition)))
         {
             tools ??= [];
-            foreach (var tool in gatewayTools)
+            foreach (var tool in gatewayTools.Where(tool => enableTools || tool is ExtractionDefinition))
             {
                 var descriptor = JsonSerializer.SerializeToElement<HostedToolDefinition>(tool, HostedToolsJson.Options);
                 var type = descriptor.GetProperty("type").GetString()!;
@@ -581,7 +581,7 @@ internal sealed class ResponsesChatClient(HttpClient gateway, AgentModel model, 
                 (tools ??= []).Add(tool);
             }
         }
-        if ((browserWait || wait is not null) && tools?.Any(tool => tool.Type is not "function") == true)
+        if ((browserWait || wait is not null) && tools?.Any(tool => tool.Type is not ("function" or ExtractionDefinition.Kind)) == true)
             throw AgentAsyncTools.Invalid("Wait cannot be combined with provider-native tools on this agent route.");
         var request = new ResponseRequest
         {
@@ -669,10 +669,17 @@ internal sealed class ResponsesChatClient(HttpClient gateway, AgentModel model, 
         return JsonSerializer.SerializeToElement(fields).Deserialize<ResponseRequest>(ResponseJson.Default)!;
     }
 
-    private static IEnumerable<ResponseInputItem> MapMessage(ChatMessage message)
+    private IEnumerable<ResponseInputItem> MapMessage(ChatMessage message)
     {
-        var text = message.Contents.OfType<TextContent>().Select(part => message.Role == ChatRole.Assistant
-            ? (ResponseContentPart)new OutputTextPart(part.Text) : new InputTextPart(part.Text)).ToArray();
+        var text = message.Contents.Select(part => part switch
+        {
+            TextContent t when message.Role == ChatRole.Assistant => (ResponseContentPart)new OutputTextPart(t.Text),
+            TextContent t => new InputTextPart(t.Text),
+            DataContent file when message.Role == ChatRole.User && gatewayTools?.OfType<ExtractionDefinition>().Any() == true =>
+                new InputFilePart { FileData = file.Uri, Filename = file.Name },
+            DataContent or UriContent when message.Role == ChatRole.User => throw new AgentRequestException("User files require inline attachment extraction."),
+            _ => null
+        }).OfType<ResponseContentPart>().ToArray();
         if (text.Length != 0)
             yield return new ResponseInputMessage
             {

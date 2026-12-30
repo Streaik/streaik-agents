@@ -111,6 +111,9 @@ public sealed partial class AgentRuntime(HttpClient gateway, HostedToolAccess? h
                 accounting, turn, approvals?.Execution, reportHostedActivity, forms, reportMcpContext),
             _ => throw new InvalidOperationException("Agent transport was not registered.")
         };
+        if (target.Tools.Client.OfType<ExtractionDefinition>().SingleOrDefault() is { } extraction)
+            client = new ExtractionClient(client, new AttachmentExtraction(extraction, target.Model.Id!,
+                (request, ct) => ExtractAsync(target, request, accounting, ct)));
         var agentOptions = standardProtocol ? defaults?.Clone() ?? new ChatOptions() : new ChatOptions();
         agentOptions.Instructions = definition.Instructions;
         return new ChatClientAgent(client, new ChatClientAgentOptions
