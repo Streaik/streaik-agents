@@ -185,7 +185,7 @@ internal sealed record AgentInput(IReadOnlyList<Agent> Agents, AgentWorkflow Wor
                 content = [];
             }
             else if (part is TextUIPart { Text: { } text }) content.Add(new TextContent(text));
-            else if (part is FileUIPart file && role == ChatRole.User) content.Add(Attachment(file.Url, file.Filename));
+            else if (part is FileUIPart file && role == ChatRole.User) content.Add(Attachment(file.Url, file.Filename, linkType: file.MediaType));
             else if (part is ToolInvocationPart decision && AgentExecutionApproval.IsContinuation(decision) && mcp?.Execution is not null)
             {
                 if (active || Streaik.Vercel.Security.HostedToolContinuation.IsResult(decision)) content.Add(new AgentExecutionApproval.Decision(decision, message.Role));
@@ -200,10 +200,13 @@ internal sealed record AgentInput(IReadOnlyList<Agent> Agents, AgentWorkflow Wor
     }
 
     internal static bool HasUserInput(ChatMessage message) => message.Role == ChatRole.User &&
-        (!string.IsNullOrWhiteSpace(message.Text) || message.Contents.OfType<DataContent>().Any());
+        (!string.IsNullOrWhiteSpace(message.Text) || message.Contents.Any(part => part is DataContent or UriContent));
 
-    internal static DataContent Attachment(string? data, string? name, string? rawType = null)
+    internal static AIContent Attachment(string? data, string? name, string? rawType = null, string? linkType = null)
     {
+        if (data is not null && !data.StartsWith("data:", StringComparison.OrdinalIgnoreCase) &&
+            Uri.TryCreate(data, UriKind.Absolute, out var url) && url.Scheme is "https" or "http" && url.UserInfo.Length == 0)
+            return new UriContent(url, linkType ?? rawType ?? "application/octet-stream") { AdditionalProperties = new() { ["filename"] = name } };
         try
         {
             var file = AttachmentExtraction.Inline(data, rawType, name, raw: rawType is not null);
@@ -251,7 +254,7 @@ internal sealed record AgentInput(IReadOnlyList<Agent> Agents, AgentWorkflow Wor
             List<AIContent> parts = content.Text is { } plain ? [new TextContent(plain)] : (content.Parts ?? []).Select<ResponseContentPart, AIContent>(part => part switch
             {
                 InputTextPart { Text: { } value } => new TextContent(value),
-                InputFilePart file when role == ChatRole.User => Attachment(file.FileData, file.Filename, "application/octet-stream"),
+                InputFilePart file when role == ChatRole.User => Attachment(file.FileData ?? file.FileUrl, file.Filename, "application/octet-stream"),
                 InputImagePart image when role == ChatRole.User => Attachment(image.ImageUrl, null),
                 InputAudioPart audio when role == ChatRole.User => Attachment(audio.AudioUrl, null),
                 OutputTextPart { Text: { } value } when role == ChatRole.Assistant => new TextContent(value),

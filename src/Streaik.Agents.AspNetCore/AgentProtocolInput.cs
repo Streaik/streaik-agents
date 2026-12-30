@@ -187,6 +187,10 @@ internal static class AgentProtocolInput
                         if (!assistant) history.RequireResults();
                         parts.Add(new TextContent(value));
                         break;
+                    case { Type: "document" or "image", Source: { Type: "url", Url: { } url } } when !assistant:
+                        history.RequireResults();
+                        parts.Add(AgentInput.Attachment(url, block.Title, linkType: block.Type == "image" ? "image/*" : null));
+                        break;
                     case { Type: "document" or "image", Source: { Type: "base64" } source } when !assistant:
                         history.RequireResults();
                         parts.Add(AgentInput.Attachment(source.Data, block.Title, source.MediaType ?? "application/octet-stream"));

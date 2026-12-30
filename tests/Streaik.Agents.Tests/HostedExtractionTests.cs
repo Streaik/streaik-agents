@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Text.Json.Nodes;
 
 namespace Streaik.Agents.Tests;
 
@@ -54,6 +55,70 @@ public sealed class HostedExtractionTests
             Assert.DoesNotContain("extraction", payload);
             Assert.Equal(3, payload.Split("Alice").Length);
         }
+    }
+
+    [Theory]
+    [InlineData("client", null)]
+    [InlineData("server", null)]
+    [InlineData("client", "client")]
+    [InlineData("server", "server")]
+    [InlineData("client", "server")]
+    [InlineData("server", "client")]
+    public async Task File_read_uses_one_owner_and_only_forwards_extracted_values(string execution, string? extraction)
+    {
+        await using var host = await TestAgentHost.StartAsync();
+        host.Gateway.Respond = call => call.Endpoint.AbsolutePath.EndsWith("/api/extractions")
+            ? GatewayFixture.Reply("""{"answers":{"Name":{"type":"text","value":"Alice"}},"warnings":[]}""") : GatewayFixture.Text(call, "Done");
+        var input = JsonNode.Parse(JsonSerializer.Serialize(Input(extraction ?? execution, "v1/responses"))
+            .Replace("image/png", "text/plain").Replace("invoice.png", "invoice.txt").Replace("AQID", "cHJpdmF0ZQ=="))!;
+        var tools = input["agent"]!["tools"]!.AsArray();
+        if (extraction is null) tools.Clear();
+        tools.Add(new JsonObject { ["type"] = "file_read", ["execution"] = execution });
+        using var request = TestAgentHost.Post("/api/chat", input, "fixture-key");
+        using var response = await host.Client.SendAsync(request);
+        var wire = await response.Content.ReadAsStringAsync();
+        var calls = host.Gateway.Calls.ToArray();
+        if (extraction is not null && extraction != execution)
+        {
+            Assert.Empty(calls);
+            Assert.Contains("same execution", wire);
+            return;
+        }
+        Assert.True(response.IsSuccessStatusCode, wire);
+        Assert.Equal(extraction == "client" ? 2 : 1, calls.Length);
+        var payload = calls[^1].Body.GetRawText();
+        Assert.Contains("invoice.txt", payload);
+        Assert.Equal(execution == "server", payload.Contains("file_read"));
+        Assert.Equal(execution == "server", payload.Contains("cHJpdmF0ZQ"));
+        Assert.Equal(execution == "client" && extraction is null, payload.Contains("private"));
+        if (extraction == "client")
+        {
+            Assert.Equal("private", calls[0].Body.GetProperty("state")[0].GetProperty("text").GetString());
+            Assert.Contains("Alice", payload);
+        }
+    }
+
+    [Theory]
+    [InlineData("v1/responses")]
+    [InlineData("v1/messages")]
+    [InlineData("v1/chat/completions")]
+    public async Task Local_read_passes_links_and_unsupported_attachments_without_exposing_a_function(string transport)
+    {
+        await using var host = await TestAgentHost.StartAsync();
+        host.Gateway.Respond = call => transport == "v1/responses" ? GatewayFixture.Text(call, "Done") : GatewayFixture.Native(call, "Done");
+        var input = JsonSerializer.SerializeToNode(Input("client", transport))!;
+        input["agent"]!["tools"] = new JsonArray(new JsonObject { ["type"] = "file_read", ["execution"] = "client" });
+        const string url = "https://example.test/remote.pdf";
+        input["messages"]![2]!["parts"]!.AsArray().Add(new JsonObject { ["type"] = "file", ["mediaType"] = "application/pdf",
+            ["filename"] = "remote.pdf", ["url"] = url });
+        using var request = TestAgentHost.Post("/api/chat", input, "fixture-key");
+        using var response = await host.Client.SendAsync(request);
+        Assert.True(response.IsSuccessStatusCode, await response.Content.ReadAsStringAsync());
+        var wire = Assert.Single(host.Gateway.Calls).Body.GetRawText();
+        Assert.Contains(url, wire);
+        Assert.Contains("invoice.png", wire);
+        Assert.Contains("AQID", wire);
+        Assert.DoesNotContain("file_read", wire);
     }
 
     [Theory]

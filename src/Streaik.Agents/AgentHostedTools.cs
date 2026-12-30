@@ -68,6 +68,10 @@ internal sealed record AgentHostedTools(HostedToolDefinition[] Client, HostedToo
             throw new AgentRequestException("Configure Wait at only one execution location.", "invalid_agent_tool");
         if (client.Concat(server).OfType<ExtractionDefinition>().Skip(1).Any())
             throw new AgentRequestException("Configure Extraction at only one execution location.", "invalid_agent_tool");
+        if (client.Concat(server).OfType<FileReadDefinition>().Skip(1).Any())
+            throw new AgentRequestException("Configure File read only once.", "invalid_agent_tool");
+        if (client.OfType<AttachmentDirective>().Any() && server.OfType<AttachmentDirective>().Any())
+            throw new AgentRequestException("File read and Extraction must use the same execution mode.", "invalid_agent_tool");
         if (client.Concat(server).OfType<ResourceReadDefinition>().Skip(1).Any())
             throw new AgentRequestException("Configure Read resources at only one execution location.", "invalid_agent_tool");
         if (NeedsWait(client) || NeedsWait(server))
@@ -154,7 +158,7 @@ public sealed partial class AgentRuntime
                 ((Agent.DefaultTransport, "openai") or (MessagesGatewayProtocol.Path, "anthropic"))
             || target.Model.Id is "anthropic/agent" || target.Model.Id?.StartsWith("anthropic/agent/", StringComparison.Ordinal) == true))
             throw NativeGatewayProtocol.Unsupported("Wait requires native OpenAI Responses or Anthropic Messages.");
-        var callable = target.Tools.Client.Where(tool => tool is not ExtractionDefinition).ToArray();
+        var callable = target.Tools.Client.Where(tool => tool is not AttachmentDirective).ToArray();
         if (callable.Length == 0) return null;
         try { return await HostedToolFailure.RunAsync(() => HostedToolTurn.CreateAsync(callable, ToolCaller.Direct, new(hostedAccess?.AuthorizeMcp,
             hostedAccess?.ResolveSkill ?? target.ResolveSkill, hostedAccess?.CreateMcpHandler,

@@ -24,7 +24,7 @@ public sealed partial class AgentRuntime
     }
 
     // Both streaming and non-streaming agents (including workflow participants) pass through here.
-    private sealed class ExtractionClient(IChatClient inner, AttachmentExtraction extraction) : DelegatingChatClient(inner)
+    private sealed class ExtractionClient(IChatClient inner, AttachmentExtraction extraction, bool requireInline) : DelegatingChatClient(inner)
     {
         public override async Task<ChatResponse> GetResponseAsync(IEnumerable<ChatMessage> messages, ChatOptions? options = null,
             CancellationToken cancellationToken = default) =>
@@ -47,13 +47,15 @@ public sealed partial class AgentRuntime
                 var parts = message.Contents.ToList();
                 for (var j = 0; j < parts.Count; j++)
                 {
-                    if (parts[j] is UriContent) throw new AgentRequestException("Extraction requires inline attachments.");
+                    ct.ThrowIfCancellationRequested();
+                    if (requireInline && parts[j] is UriContent) throw new AgentRequestException("Extraction requires inline attachments.");
                     if (parts[j] is not DataContent data) continue;
                     try
                     {
                         var file = AttachmentExtraction.Inline(data.Uri, data.MediaType, data.Name);
-                        parts[j] = new TextContent(await extraction.ReplaceAsync(file, ct));
+                        if (await extraction.ReplaceAsync(file, ct) is { } text) parts[j] = new TextContent(text);
                     }
+                    catch (JsonException) when (!requireInline) { throw new AgentRequestException("Could not read the complete document."); }
                     catch (JsonException) { throw new AgentGatewayHttpException(System.Net.HttpStatusCode.BadGateway, "Invalid attachment extraction result."); }
                 }
                 history[i] = message.Clone();

@@ -13,7 +13,7 @@ internal sealed class ResponsesChatClient(HttpClient gateway, AgentModel model, 
     ChatOptions? defaults = null, AgentRunAccounting? accounting = null, HostedToolTurn? hosted = null,
     HostedToolDefinition[]? gatewayTools = null, ResponseToolDefinition[]? nativeTools = null, AgentMcpApprovals? approvals = null,
     bool reportHostedActivity = false, bool standardProtocol = false, WaitToolDefinition? wait = null, AgentMcpForms? forms = null,
-    JsonElement? responseFormat = null, bool reportMcpContext = false) : IChatClient
+    JsonElement? responseFormat = null, bool reportMcpContext = false, bool localFileRead = false) : IChatClient
 {
     private const int MaximumToolRounds = 12;
     private static readonly HashSet<string> ProtectedFields = new(StringComparer.OrdinalIgnoreCase)
@@ -553,10 +553,10 @@ internal sealed class ResponsesChatClient(HttpClient gateway, AgentModel model, 
             declaration.Extra!["strict"] = JsonSerializer.SerializeToElement(true);
             (tools ??= []).Add(declaration);
         }
-        if (gatewayTools is { Length: > 0 } && (enableTools || gatewayTools.Any(tool => tool is ExtractionDefinition)))
+        if (gatewayTools is { Length: > 0 } && (enableTools || gatewayTools.Any(tool => tool is AttachmentDirective)))
         {
             tools ??= [];
-            foreach (var tool in gatewayTools.Where(tool => enableTools || tool is ExtractionDefinition))
+            foreach (var tool in gatewayTools.Where(tool => enableTools || tool is AttachmentDirective))
             {
                 var descriptor = JsonSerializer.SerializeToElement<HostedToolDefinition>(tool, HostedToolsJson.Options);
                 var type = descriptor.GetProperty("type").GetString()!;
@@ -581,7 +581,7 @@ internal sealed class ResponsesChatClient(HttpClient gateway, AgentModel model, 
                 (tools ??= []).Add(tool);
             }
         }
-        if ((browserWait || wait is not null) && tools?.Any(tool => tool.Type is not ("function" or ExtractionDefinition.Kind)) == true)
+        if ((browserWait || wait is not null) && tools?.Any(tool => tool.Type is not ("function" or ExtractionDefinition.Kind or FileReadDefinition.Kind)) == true)
             throw AgentAsyncTools.Invalid("Wait cannot be combined with provider-native tools on this agent route.");
         var request = new ResponseRequest
         {
@@ -675,8 +675,10 @@ internal sealed class ResponsesChatClient(HttpClient gateway, AgentModel model, 
         {
             TextContent t when message.Role == ChatRole.Assistant => (ResponseContentPart)new OutputTextPart(t.Text),
             TextContent t => new InputTextPart(t.Text),
-            DataContent file when message.Role == ChatRole.User && gatewayTools?.OfType<ExtractionDefinition>().Any() == true =>
+            DataContent file when message.Role == ChatRole.User && (localFileRead || gatewayTools?.OfType<AttachmentDirective>().Any() == true) =>
                 new InputFilePart { FileData = file.Uri, Filename = file.Name },
+            UriContent link when message.Role == ChatRole.User && (localFileRead || gatewayTools?.OfType<FileReadDefinition>().Any() == true) =>
+                new InputFilePart { FileUrl = link.Uri.ToString(), Filename = link.AdditionalProperties?["filename"] as string },
             DataContent or UriContent when message.Role == ChatRole.User => throw new AgentRequestException("User files require inline attachment extraction."),
             _ => null
         }).OfType<ResponseContentPart>().ToArray();

@@ -101,19 +101,22 @@ public sealed partial class AgentRuntime(HttpClient gateway, HostedToolAccess? h
         if (!standardProtocol && approvals is not null && GetTransport(definition) != Agent.DefaultTransport &&
             ResourceReadDefinition.ExecutableTools(target.Tools.Server).OfType<ApprovableHostedToolDefinition>().Any(tool => tool.RequireApproval is not McpApprovalPolicy.Never))
             throw NativeGatewayProtocol.Unsupported("Approval-enabled gateway tools require the Responses transport. Use 'never' to run them without a prompt.");
+        var fileRead = target.Tools.Client.OfType<FileReadDefinition>().Any();
+        var extraction = target.Tools.Client.OfType<ExtractionDefinition>().SingleOrDefault();
         IChatClient client = transport switch
         {
             Agent.DefaultTransport => new ResponsesChatClient(gateway, target.Model, target.Headers, defaults, accounting,
-                turn, target.Tools.Server, target.Tools.NativeMcp, approvals, reportHostedActivity, standardProtocol, target.Tools.LocalWait, forms, responseFormat, reportMcpContext),
+                turn, target.Tools.Server, target.Tools.NativeMcp, approvals, reportHostedActivity, standardProtocol, target.Tools.LocalWait, forms, responseFormat, reportMcpContext,
+                fileRead && extraction is null),
             MessagesGatewayProtocol.Path => new NativeGatewayChatClient(new MessagesGatewayProtocol(GetProvider(target.Model) == "anthropic", responseFormat), gateway, target, defaults,
                 accounting, turn, approvals?.Execution, reportHostedActivity, forms, reportMcpContext),
             ChatCompletionsGatewayProtocol.Path => new NativeGatewayChatClient(new ChatCompletionsGatewayProtocol(responseFormat), gateway, target, defaults,
                 accounting, turn, approvals?.Execution, reportHostedActivity, forms, reportMcpContext),
             _ => throw new InvalidOperationException("Agent transport was not registered.")
         };
-        if (target.Tools.Client.OfType<ExtractionDefinition>().SingleOrDefault() is { } extraction)
+        if (fileRead || extraction is not null)
             client = new ExtractionClient(client, new AttachmentExtraction(extraction, target.Model.Id!,
-                (request, ct) => ExtractAsync(target, request, accounting, ct)));
+                (request, ct) => ExtractAsync(target, request, accounting, ct), fileRead), extraction is not null);
         var agentOptions = standardProtocol ? defaults?.Clone() ?? new ChatOptions() : new ChatOptions();
         agentOptions.Instructions = definition.Instructions;
         return new ChatClientAgent(client, new ChatClientAgentOptions
